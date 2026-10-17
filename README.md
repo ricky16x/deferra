@@ -127,5 +127,6 @@ make clean
 - [x] Phase 4: decision-engine, scorecard, pricing, and decision_db (`internal/scorecard`, `internal/pricing`, `cmd/decision-engine`)
 - [x] Phase 5: loan-service, lending_db, funding saga, exposure lock, outbox (`internal/lending`, `internal/simclock`, `cmd/loan-service`)
 - [x] Phase 6: checkout-api, signed requests, JSON validation, consent, NEEDS_MORE_INFO flow, Redis orchestration (`cmd/checkout-api`, `internal/hmacauth`, `internal/redisx`)
-- [ ] Phase 7–14: See `docs/DEFERRA_SPEC.md` Section 17
+- [x] Phase 7: collector, simulated clock, conversions, retries, late fees, delinquency, defaults (`cmd/collector`, `internal/simclock`, `internal/lending`)
+- [ ] Phase 8–14: See `docs/DEFERRA_SPEC.md` Section 17
 

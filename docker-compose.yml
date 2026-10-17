@@ -186,7 +186,26 @@ services:
         condition: service_started
       loan-service:
         condition: service_started
-      decision-engine:
+  # ============================================================
+  # collector (owns scheduled clock & collection events)
+  # ============================================================
+  collector:
+    build:
+      context: .
+      args:
+        SERVICE: collector
+    container_name: deferra-collector
+    environment:
+      PORT: 8086
+      DATABASE_URL: postgres://lending_svc:lending_pass@postgres:5432/lending_db?sslmode=disable
+      LEDGER_URL: http://ledger-service:8084
+      CLOCK_SPEED: ${CLOCK_SPEED:-1}
+    ports:
+      - "8086:8086"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      ledger-service:
         condition: service_started
 
 volumes:

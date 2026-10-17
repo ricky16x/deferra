@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -139,9 +140,36 @@ type OutboxEvent struct {
 	PublishedAt *time.Time      `json:"published_at,omitempty"`
 }
 
+// Installment model per Spec Section 2.5
+type Installment struct {
+	ID             int64       `json:"id"`
+	LoanID         int64       `json:"loan_id"`
+	Seq            int         `json:"seq"`
+	DueDate        time.Time   `json:"due_date"`
+	PrincipalDue   money.Money `json:"principal_due"`
+	InterestDue    money.Money `json:"interest_due"`
+	Status         string      `json:"status"`
+	LateFeeCharged bool        `json:"late_fee_charged"`
+	Source         string      `json:"source"`
+}
+
+// Payment model per Spec Section 2.6
+type Payment struct {
+	ID            int64       `json:"id"`
+	InstallmentID int64       `json:"installment_id"`
+	Attempt       int         `json:"attempt"`
+	Amount        money.Money `json:"amount"`
+	Source        string      `json:"source"`
+	CreatedAt     time.Time   `json:"created_at"`
+}
+
 // LedgerClient executes postings against the double-entry ledger service
 type LedgerClient interface {
 	PostDisbursement(ctx context.Context, key string, customerID, merchantID string, financed, mdr, payout money.Money) error
+	PostPrincipalRepayment(ctx context.Context, key string, customerID string, amount money.Money) error
+	PostCollection(ctx context.Context, key string, customerID string, principal, interest money.Money) error
+	PostLateFee(ctx context.Context, key string, amount money.Money) error
+	PostWriteOff(ctx context.Context, key string, customerID string, amount money.Money) error
 }
 
 // HTTPLedgerClient calls ledger-service over HTTP
@@ -159,17 +187,7 @@ func NewHTTPLedgerClient(baseURL string) *HTTPLedgerClient {
 	}
 }
 
-func (c *HTTPLedgerClient) PostDisbursement(ctx context.Context, key string, customerID, merchantID string, financed, mdr, payout money.Money) error {
-	reqBody := ledger.PostingRequest{
-		IdempotencyKey: key,
-		Description:    "loan funded disbursement",
-		Entries: []ledger.EntryRequest{
-			{AccountType: ledger.AccountTypeCustomerPrincipalReceivable, OwnerID: customerID, Debit: financed, Credit: 0},
-			{AccountType: ledger.AccountTypeMerchantPayable, OwnerID: merchantID, Debit: 0, Credit: payout},
-			{AccountType: ledger.AccountTypeMDRIncome, OwnerID: "platform", Debit: 0, Credit: mdr},
-		},
-	}
-
+func (c *HTTPLedgerClient) doPost(ctx context.Context, reqBody ledger.PostingRequest) error {
 	data, err := json.Marshal(reqBody)
 	if err != nil {
 		return err
@@ -191,6 +209,79 @@ func (c *HTTPLedgerClient) PostDisbursement(ctx context.Context, key string, cus
 		return fmt.Errorf("ledger returned status %d", resp.StatusCode)
 	}
 	return nil
+}
+
+func (c *HTTPLedgerClient) PostDisbursement(ctx context.Context, key string, customerID, merchantID string, financed, mdr, payout money.Money) error {
+	return c.doPost(ctx, ledger.PostingRequest{
+		IdempotencyKey: key,
+		Description:    "loan funded disbursement",
+		Entries: []ledger.EntryRequest{
+			{AccountType: ledger.AccountTypeCustomerPrincipalReceivable, OwnerID: customerID, Debit: financed, Credit: 0},
+			{AccountType: ledger.AccountTypeMerchantPayable, OwnerID: merchantID, Debit: 0, Credit: payout},
+			{AccountType: ledger.AccountTypeMDRIncome, OwnerID: "platform", Debit: 0, Credit: mdr},
+		},
+	})
+}
+
+func (c *HTTPLedgerClient) PostPrincipalRepayment(ctx context.Context, key string, customerID string, amount money.Money) error {
+	return c.doPost(ctx, ledger.PostingRequest{
+		IdempotencyKey: key,
+		Description:    "principal repayment",
+		Entries: []ledger.EntryRequest{
+			{AccountType: ledger.AccountTypeCash, OwnerID: "platform", Debit: amount, Credit: 0},
+			{AccountType: ledger.AccountTypeCustomerPrincipalReceivable, OwnerID: customerID, Debit: 0, Credit: amount},
+		},
+	})
+}
+
+func (c *HTTPLedgerClient) PostCollection(ctx context.Context, key string, customerID string, principal, interest money.Money) error {
+	total := principal + interest
+	entries := []ledger.EntryRequest{
+		{AccountType: ledger.AccountTypeCash, OwnerID: "platform", Debit: total, Credit: 0},
+	}
+	if principal > 0 {
+		entries = append(entries, ledger.EntryRequest{
+			AccountType: ledger.AccountTypeCustomerPrincipalReceivable,
+			OwnerID:     customerID,
+			Debit:       0,
+			Credit:      principal,
+		})
+	}
+	if interest > 0 {
+		entries = append(entries, ledger.EntryRequest{
+			AccountType: ledger.AccountTypeInterestIncome,
+			OwnerID:     "platform",
+			Debit:       0,
+			Credit:      interest,
+		})
+	}
+	return c.doPost(ctx, ledger.PostingRequest{
+		IdempotencyKey: key,
+		Description:    "installment collection",
+		Entries:        entries,
+	})
+}
+
+func (c *HTTPLedgerClient) PostLateFee(ctx context.Context, key string, amount money.Money) error {
+	return c.doPost(ctx, ledger.PostingRequest{
+		IdempotencyKey: key,
+		Description:    "late fee collected",
+		Entries: []ledger.EntryRequest{
+			{AccountType: ledger.AccountTypeCash, OwnerID: "platform", Debit: amount, Credit: 0},
+			{AccountType: ledger.AccountTypeFeeIncome, OwnerID: "platform", Debit: 0, Credit: amount},
+		},
+	})
+}
+
+func (c *HTTPLedgerClient) PostWriteOff(ctx context.Context, key string, customerID string, amount money.Money) error {
+	return c.doPost(ctx, ledger.PostingRequest{
+		IdempotencyKey: key,
+		Description:    "default write-off",
+		Entries: []ledger.EntryRequest{
+			{AccountType: ledger.AccountTypeCreditLossExpense, OwnerID: "platform", Debit: amount, Credit: 0},
+			{AccountType: ledger.AccountTypeCustomerPrincipalReceivable, OwnerID: customerID, Debit: 0, Credit: amount},
+		},
+	})
 }
 
 // DirectLedgerClient directly calls an in-process ledger.Store (useful for testing)
@@ -216,6 +307,75 @@ func (c *DirectLedgerClient) PostDisbursement(ctx context.Context, key string, c
 	return err
 }
 
+func (c *DirectLedgerClient) PostPrincipalRepayment(ctx context.Context, key string, customerID string, amount money.Money) error {
+	req := ledger.PostingRequest{
+		IdempotencyKey: key,
+		Description:    "principal repayment",
+		Entries: []ledger.EntryRequest{
+			{AccountType: ledger.AccountTypeCash, OwnerID: "platform", Debit: amount, Credit: 0},
+			{AccountType: ledger.AccountTypeCustomerPrincipalReceivable, OwnerID: customerID, Debit: 0, Credit: amount},
+		},
+	}
+	_, _, err := c.store.RecordPosting(ctx, req)
+	return err
+}
+
+func (c *DirectLedgerClient) PostCollection(ctx context.Context, key string, customerID string, principal, interest money.Money) error {
+	total := principal + interest
+	entries := []ledger.EntryRequest{
+		{AccountType: ledger.AccountTypeCash, OwnerID: "platform", Debit: total, Credit: 0},
+	}
+	if principal > 0 {
+		entries = append(entries, ledger.EntryRequest{
+			AccountType: ledger.AccountTypeCustomerPrincipalReceivable,
+			OwnerID:     customerID,
+			Debit:       0,
+			Credit:      principal,
+		})
+	}
+	if interest > 0 {
+		entries = append(entries, ledger.EntryRequest{
+			AccountType: ledger.AccountTypeInterestIncome,
+			OwnerID:     "platform",
+			Debit:       0,
+			Credit:      interest,
+		})
+	}
+	req := ledger.PostingRequest{
+		IdempotencyKey: key,
+		Description:    "installment collection",
+		Entries:        entries,
+	}
+	_, _, err := c.store.RecordPosting(ctx, req)
+	return err
+}
+
+func (c *DirectLedgerClient) PostLateFee(ctx context.Context, key string, amount money.Money) error {
+	req := ledger.PostingRequest{
+		IdempotencyKey: key,
+		Description:    "late fee collected",
+		Entries: []ledger.EntryRequest{
+			{AccountType: ledger.AccountTypeCash, OwnerID: "platform", Debit: amount, Credit: 0},
+			{AccountType: ledger.AccountTypeFeeIncome, OwnerID: "platform", Debit: 0, Credit: amount},
+		},
+	}
+	_, _, err := c.store.RecordPosting(ctx, req)
+	return err
+}
+
+func (c *DirectLedgerClient) PostWriteOff(ctx context.Context, key string, customerID string, amount money.Money) error {
+	req := ledger.PostingRequest{
+		IdempotencyKey: key,
+		Description:    "default write-off",
+		Entries: []ledger.EntryRequest{
+			{AccountType: ledger.AccountTypeCreditLossExpense, OwnerID: "platform", Debit: amount, Credit: 0},
+			{AccountType: ledger.AccountTypeCustomerPrincipalReceivable, OwnerID: customerID, Debit: 0, Credit: amount},
+		},
+	}
+	_, _, err := c.store.RecordPosting(ctx, req)
+	return err
+}
+
 // Store abstracts lending_db persistence
 type Store interface {
 	CreateMerchant(ctx context.Context, m Merchant) error
@@ -234,12 +394,22 @@ type Store interface {
 	GetLoanByOrderID(ctx context.Context, orderID string) (*Loan, error)
 	ActivateLoan(ctx context.Context, loanID int64, disbursedAt time.Time, outboxPayload []byte) error
 	GetPendingFundingLoans(ctx context.Context) ([]*Loan, error)
+	GetActiveInterestFreeLoansDue(ctx context.Context, asOf time.Time) ([]*Loan, error)
+	UpdateLoanState(ctx context.Context, loanID int64, state string) error
 
 	GetCustomerExposure(ctx context.Context, customerID string) (money.Money, error)
 	LockAndCheckExposure(ctx context.Context, customerID string, additionalAmount, exposureCap money.Money) (bool, money.Money, error)
 	CommitExposureIncrease(ctx context.Context, customerID string, amount money.Money) error
+	ReduceExposure(ctx context.Context, customerID string, amount money.Money) error
+
+	CreateInstallments(ctx context.Context, installments []Installment) error
+	GetDueInstallments(ctx context.Context, asOf time.Time) ([]Installment, error)
+	GetInstallmentsByLoan(ctx context.Context, loanID int64) ([]Installment, error)
+	UpdateInstallmentStatus(ctx context.Context, id int64, status string, lateFeeCharged bool) error
+	RecordPayment(ctx context.Context, p Payment) error
 
 	GetOutboxEvents(ctx context.Context, topic string) ([]OutboxEvent, error)
+	AddOutboxEvent(ctx context.Context, topic, eventKey string, payload []byte) error
 }
 
 // PGStore implements Store backed by PostgreSQL (lending_db)
@@ -598,30 +768,195 @@ func (s *PGStore) GetOutboxEvents(ctx context.Context, topic string) ([]OutboxEv
 	return events, nil
 }
 
+func (s *PGStore) GetActiveInterestFreeLoansDue(ctx context.Context, asOf time.Time) ([]*Loan, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, order_id, customer_id, merchant_id, principal, down_payment, mdr, tier, free_days, free_end_date, annual_rate_bps, tenor_months, state, disbursed_at, source, created_at
+		FROM loans
+		WHERE state = 'ACTIVE_INTEREST_FREE' AND free_end_date <= $1
+		ORDER BY free_end_date ASC, id ASC
+	`, asOf)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var result []*Loan
+	for rows.Next() {
+		var res Loan
+		var principal, downPayment, mdr int64
+		var rateBps int
+		err := rows.Scan(
+			&res.ID, &res.OrderID, &res.CustomerID, &res.MerchantID, &principal, &downPayment,
+			&mdr, &res.Tier, &res.FreeDays, &res.FreeEndDate, &rateBps, &res.TenorMonths,
+			&res.State, &res.DisbursedAt, &res.Source, &res.CreatedAt,
+		)
+		if err != nil {
+			return nil, err
+		}
+		res.Principal = money.Money(principal)
+		res.DownPayment = money.Money(downPayment)
+		res.MDR = money.Money(mdr)
+		res.AnnualRateBps = money.RateBps(rateBps)
+		result = append(result, &res)
+	}
+	return result, nil
+}
+
+func (s *PGStore) UpdateLoanState(ctx context.Context, loanID int64, state string) error {
+	_, err := s.pool.Exec(ctx, `
+		UPDATE loans SET state = $1 WHERE id = $2
+	`, state, loanID)
+	return err
+}
+
+func (s *PGStore) ReduceExposure(ctx context.Context, customerID string, amount money.Money) error {
+	_, err := s.pool.Exec(ctx, `
+		UPDATE customer_exposure
+		SET outstanding_principal = GREATEST(0, outstanding_principal - $1), updated_at = NOW()
+		WHERE customer_id = $2
+	`, int64(amount), customerID)
+	return err
+}
+
+func (s *PGStore) AddOutboxEvent(ctx context.Context, topic, eventKey string, payload []byte) error {
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO outbox (topic, event_key, payload, created_at)
+		VALUES ($1, $2, $3, NOW())
+	`, topic, eventKey, payload)
+	return err
+}
+
+func (s *PGStore) CreateInstallments(ctx context.Context, installments []Installment) error {
+	for _, inst := range installments {
+		src := inst.Source
+		if src == "" {
+			src = "run"
+		}
+		_, err := s.pool.Exec(ctx, `
+			INSERT INTO installments (loan_id, seq, due_date, principal_due, interest_due, status, late_fee_charged, source)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+			ON CONFLICT (loan_id, seq) DO NOTHING
+		`, inst.LoanID, inst.Seq, inst.DueDate, int64(inst.PrincipalDue), int64(inst.InterestDue), inst.Status, inst.LateFeeCharged, src)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *PGStore) GetDueInstallments(ctx context.Context, asOf time.Time) ([]Installment, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, loan_id, seq, due_date, principal_due, interest_due, status, late_fee_charged, source
+		FROM installments
+		WHERE status NOT IN ('PAID', 'DEFAULTED') AND due_date <= $1
+		ORDER BY due_date ASC, id ASC
+	`, asOf)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var result []Installment
+	for rows.Next() {
+		var inst Installment
+		var pDue, iDue int64
+		err := rows.Scan(
+			&inst.ID, &inst.LoanID, &inst.Seq, &inst.DueDate, &pDue, &iDue,
+			&inst.Status, &inst.LateFeeCharged, &inst.Source,
+		)
+		if err != nil {
+			return nil, err
+		}
+		inst.PrincipalDue = money.Money(pDue)
+		inst.InterestDue = money.Money(iDue)
+		result = append(result, inst)
+	}
+	return result, nil
+}
+
+func (s *PGStore) GetInstallmentsByLoan(ctx context.Context, loanID int64) ([]Installment, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, loan_id, seq, due_date, principal_due, interest_due, status, late_fee_charged, source
+		FROM installments
+		WHERE loan_id = $1
+		ORDER BY seq ASC
+	`, loanID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var result []Installment
+	for rows.Next() {
+		var inst Installment
+		var pDue, iDue int64
+		err := rows.Scan(
+			&inst.ID, &inst.LoanID, &inst.Seq, &inst.DueDate, &pDue, &iDue,
+			&inst.Status, &inst.LateFeeCharged, &inst.Source,
+		)
+		if err != nil {
+			return nil, err
+		}
+		inst.PrincipalDue = money.Money(pDue)
+		inst.InterestDue = money.Money(iDue)
+		result = append(result, inst)
+	}
+	return result, nil
+}
+
+func (s *PGStore) UpdateInstallmentStatus(ctx context.Context, id int64, status string, lateFeeCharged bool) error {
+	_, err := s.pool.Exec(ctx, `
+		UPDATE installments
+		SET status = $1, late_fee_charged = $2
+		WHERE id = $3
+	`, status, lateFeeCharged, id)
+	return err
+}
+
+func (s *PGStore) RecordPayment(ctx context.Context, p Payment) error {
+	src := p.Source
+	if src == "" {
+		src = "run"
+	}
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO payments (installment_id, attempt, amount, source, created_at)
+		VALUES ($1, $2, $3, $4, $5)
+		ON CONFLICT (installment_id, attempt) DO NOTHING
+	`, p.InstallmentID, p.Attempt, int64(p.Amount), src, p.CreatedAt)
+	return err
+}
+
 // MemStore implements in-memory Store for unit tests and crash simulation
 type MemStore struct {
-	mu          sync.Mutex
-	merchants   map[string]*Merchant
-	orders      map[string]*Order
-	offers      map[string]*Offer
-	loans       map[int64]*Loan
-	loansByOrd  map[string]*Loan
-	exposure    map[string]money.Money
-	outbox      []OutboxEvent
-	nextLoanID  int64
-	nextEventID int64
+	mu           sync.Mutex
+	merchants    map[string]*Merchant
+	orders       map[string]*Order
+	offers       map[string]*Offer
+	loans        map[int64]*Loan
+	loansByOrd   map[string]*Loan
+	exposure     map[string]money.Money
+	outbox       []OutboxEvent
+	installments map[int64]*Installment
+	payments     []Payment
+	nextLoanID   int64
+	nextEventID  int64
+	nextInstID   int64
+	nextPayID    int64
 }
 
 func NewMemStore() *MemStore {
 	return &MemStore{
-		merchants:   make(map[string]*Merchant),
-		orders:      make(map[string]*Order),
-		offers:      make(map[string]*Offer),
-		loans:       make(map[int64]*Loan),
-		loansByOrd:  make(map[string]*Loan),
-		exposure:    make(map[string]money.Money),
-		nextLoanID:  1,
-		nextEventID: 1,
+		merchants:    make(map[string]*Merchant),
+		orders:       make(map[string]*Order),
+		offers:       make(map[string]*Offer),
+		loans:        make(map[int64]*Loan),
+		loansByOrd:   make(map[string]*Loan),
+		exposure:     make(map[string]money.Money),
+		installments: make(map[int64]*Installment),
+		nextLoanID:   1,
+		nextEventID:  1,
+		nextInstID:   1,
+		nextPayID:    1,
 	}
 }
 
@@ -816,6 +1151,127 @@ func (m *MemStore) GetOutboxEvents(_ context.Context, topic string) ([]OutboxEve
 		}
 	}
 	return evs, nil
+}
+
+func (m *MemStore) GetActiveInterestFreeLoansDue(_ context.Context, asOf time.Time) ([]*Loan, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var result []*Loan
+	for _, l := range m.loans {
+		if l.State == StateActiveInterestFree && !l.FreeEndDate.After(asOf) {
+			lCopy := *l
+			result = append(result, &lCopy)
+		}
+	}
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].FreeEndDate.Equal(result[j].FreeEndDate) {
+			return result[i].ID < result[j].ID
+		}
+		return result[i].FreeEndDate.Before(result[j].FreeEndDate)
+	})
+	return result, nil
+}
+
+func (m *MemStore) UpdateLoanState(_ context.Context, loanID int64, state string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	l, ok := m.loans[loanID]
+	if !ok {
+		return ErrLoanNotFound
+	}
+	l.State = state
+	return nil
+}
+
+func (m *MemStore) ReduceExposure(_ context.Context, customerID string, amount money.Money) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.exposure[customerID] -= amount
+	if m.exposure[customerID] < 0 {
+		m.exposure[customerID] = 0
+	}
+	return nil
+}
+
+func (m *MemStore) AddOutboxEvent(_ context.Context, topic, eventKey string, payload []byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.outbox = append(m.outbox, OutboxEvent{
+		ID:        m.nextEventID,
+		Topic:     topic,
+		EventKey:  eventKey,
+		Payload:   payload,
+		CreatedAt: time.Now().UTC(),
+	})
+	m.nextEventID++
+	return nil
+}
+
+func (m *MemStore) CreateInstallments(_ context.Context, installments []Installment) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, inst := range installments {
+		instCopy := inst
+		instCopy.ID = m.nextInstID
+		m.nextInstID++
+		m.installments[instCopy.ID] = &instCopy
+	}
+	return nil
+}
+
+func (m *MemStore) GetDueInstallments(_ context.Context, asOf time.Time) ([]Installment, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var result []Installment
+	for _, inst := range m.installments {
+		if inst.Status != InstallmentPaid && inst.Status != InstallmentDefaulted && !inst.DueDate.After(asOf) {
+			result = append(result, *inst)
+		}
+	}
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].DueDate.Equal(result[j].DueDate) {
+			return result[i].ID < result[j].ID
+		}
+		return result[i].DueDate.Before(result[j].DueDate)
+	})
+	return result, nil
+}
+
+func (m *MemStore) GetInstallmentsByLoan(_ context.Context, loanID int64) ([]Installment, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var result []Installment
+	for _, inst := range m.installments {
+		if inst.LoanID == loanID {
+			result = append(result, *inst)
+		}
+	}
+	sort.Slice(result, func(i, j int) bool {
+		return result[i].Seq < result[j].Seq
+	})
+	return result, nil
+}
+
+func (m *MemStore) UpdateInstallmentStatus(_ context.Context, id int64, status string, lateFeeCharged bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	inst, ok := m.installments[id]
+	if !ok {
+		return fmt.Errorf("installment %d not found", id)
+	}
+	inst.Status = status
+	inst.LateFeeCharged = lateFeeCharged
+	return nil
+}
+
+func (m *MemStore) RecordPayment(_ context.Context, p Payment) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	pCopy := p
+	pCopy.ID = m.nextPayID
+	m.nextPayID++
+	m.payments = append(m.payments, pCopy)
+	return nil
 }
 
 // Service manages orders, offers, loans, exposure lock, and the funding saga

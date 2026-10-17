@@ -90,8 +90,20 @@ loadtest: ## Run the load generator
 
 ## ---- Simulated clock (Phase 7+) ----
 
-clock: ## Control the simulated clock
-	@echo "TODO: clock control (Phase 7)"
+clock: ## Control the simulated clock (e.g. make clock SPEED=3600, ADVANCE=30d, PAUSE=1)
+	@if [ -n "$(SPEED)" ]; then \
+		curl -s -X POST http://localhost:8086/v1/clock/speed -H "Content-Type: application/json" -d '{"speed": $(SPEED)}'; echo ""; \
+	elif [ -n "$(ADVANCE)" ]; then \
+		curl -s -X POST http://localhost:8086/v1/clock/advance -H "Content-Type: application/json" -d '{"duration": "$(ADVANCE)"}'; echo ""; \
+	elif [ -n "$(PAUSE)" ]; then \
+		if [ "$(PAUSE)" = "1" ] || [ "$(PAUSE)" = "true" ]; then \
+			curl -s -X POST http://localhost:8086/v1/clock/pause -H "Content-Type: application/json" -d '{"paused": true}'; echo ""; \
+		else \
+			curl -s -X POST http://localhost:8086/v1/clock/pause -H "Content-Type: application/json" -d '{"paused": false}'; echo ""; \
+		fi; \
+	else \
+		curl -s http://localhost:8086/v1/clock; echo ""; \
+	fi
 
 ## ---- Kafka topics ----
 

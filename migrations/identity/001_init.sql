@@ -31,3 +31,4 @@ CREATE INDEX IF NOT EXISTS idx_consents_customer_id ON consents(customer_id);
 -- Privileges for checkout_svc runtime role
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO checkout_svc;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO checkout_svc;
+

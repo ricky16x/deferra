@@ -69,6 +69,7 @@ CREATE TABLE IF NOT EXISTS installments (
     principal_due BIGINT NOT NULL,
     interest_due BIGINT NOT NULL,
     status VARCHAR(32) NOT NULL DEFAULT 'SCHEDULED', -- SCHEDULED, DUE, PAID, RETRYING, LATE, DEFAULTED
+    late_fee_charged BOOLEAN NOT NULL DEFAULT false,
     source VARCHAR(16) NOT NULL DEFAULT 'run',
     UNIQUE (loan_id, seq)
 );

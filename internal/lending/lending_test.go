@@ -38,6 +38,22 @@ func (f *faultyLedgerClient) PostDisbursement(ctx context.Context, key string, c
 	return f.realClient.PostDisbursement(ctx, key, customerID, merchantID, financed, mdr, payout)
 }
 
+func (f *faultyLedgerClient) PostPrincipalRepayment(ctx context.Context, key string, customerID string, amount money.Money) error {
+	return f.realClient.PostPrincipalRepayment(ctx, key, customerID, amount)
+}
+
+func (f *faultyLedgerClient) PostCollection(ctx context.Context, key string, customerID string, principal, interest money.Money) error {
+	return f.realClient.PostCollection(ctx, key, customerID, principal, interest)
+}
+
+func (f *faultyLedgerClient) PostLateFee(ctx context.Context, key string, amount money.Money) error {
+	return f.realClient.PostLateFee(ctx, key, amount)
+}
+
+func (f *faultyLedgerClient) PostWriteOff(ctx context.Context, key string, customerID string, amount money.Money) error {
+	return f.realClient.PostWriteOff(ctx, key, customerID, amount)
+}
+
 func setupTestEnvironment(t *testing.T) (*lending.Service, *lending.MemStore, ledger.Store, *simclock.FixedClock) {
 	t.Helper()
 	store := lending.NewMemStore()
@@ -353,7 +369,7 @@ func TestOfferExpiration(t *testing.T) {
 	seedOrderAndOffer(t, store, orderID, offerID, customerID, amount, clock.Now(ctx).Add(15*time.Minute))
 
 	// Fast-forward clock by 16 minutes
-	clock.Advance(16 * time.Minute)
+	_ = clock.Advance(ctx, 16*time.Minute)
 
 	_, err := svc.AcceptOffer(ctx, offerID, lending.AcceptOfferRequest{
 		OrderID:     orderID,
