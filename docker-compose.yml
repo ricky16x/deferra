@@ -1,0 +1,95 @@
+# Deferra — Docker Compose
+# Phase 0: Infrastructure only (Postgres, Redis, Kafka, topic init).
+# Services are added in later phases as they are implemented.
+
+services:
+  # ============================================================
+  # PostgreSQL: 5 databases, 5 roles
+  # ============================================================
+  postgres:
+    image: postgres:16-bookworm
+    container_name: deferra-postgres
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./scripts/postgres-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres && psql -U postgres -d identity_db -c 'SELECT 1' && psql -U postgres -d ledger_db -c 'SELECT 1'"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  # ============================================================
+  # Redis (disposable cache)
+  # ============================================================
+  redis:
+    image: redis:7.4-bookworm
+    container_name: deferra-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # ============================================================
+  # Kafka (KRaft, single broker, combined mode)
+  # ============================================================
+  kafka:
+    image: apache/kafka:3.9.0
+    container_name: deferra-kafka
+    ports:
+      - "9092:9092"
+      - "9093:9093"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_LOG_DIRS: /tmp/kraft-combined-logs
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+    volumes:
+      - kafka_data:/tmp/kraft-combined-logs
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+  # ============================================================
+  # Kafka topic initializer (runs once)
+  # ============================================================
+  kafka-init:
+    image: apache/kafka:3.9.0
+    container_name: deferra-kafka-init
+    depends_on:
+      kafka:
+        condition: service_healthy
+    volumes:
+      - ./scripts/create_topics.sh:/scripts/create_topics.sh:ro
+    entrypoint: ["/bin/bash", "/scripts/create_topics.sh"]
+    restart: "no"
+
+volumes:
+  pg_data:
+    name: deferra_pg_data
+  redis_data:
+    name: deferra_redis_data
+  kafka_data:
+    name: deferra_kafka_data
+
