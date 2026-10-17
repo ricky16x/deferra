@@ -138,6 +138,27 @@ services:
       postgres:
         condition: service_healthy
 
+  # ============================================================
+  # loan-service (owns lending_db)
+  # ============================================================
+  loan-service:
+    build:
+      context: .
+      args:
+        SERVICE: loan-service
+    container_name: deferra-loan-service
+    environment:
+      PORT: 8085
+      DATABASE_URL: postgres://lending_svc:lending_pass@postgres:5432/lending_db?sslmode=disable
+      LEDGER_URL: http://ledger-service:8084
+    ports:
+      - "8085:8085"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      ledger-service:
+        condition: service_started
+
 volumes:
   pg_data:
     name: deferra_pg_data

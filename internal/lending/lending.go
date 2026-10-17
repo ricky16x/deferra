@@ -1,0 +1,1211 @@
+package lending
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/ricky16x/deferra/internal/ledger"
+	"github.com/ricky16x/deferra/internal/money"
+	"github.com/ricky16x/deferra/internal/pricing"
+	"github.com/ricky16x/deferra/internal/simclock"
+)
+
+// Loan states per Spec Section 2.5
+const (
+	StateCreated            = "CREATED"
+	StatePendingFunding     = "PENDING_FUNDING"
+	StateActiveInterestFree = "ACTIVE_INTEREST_FREE"
+	StateConverted          = "CONVERTED"
+	StateActiveEMI          = "ACTIVE_EMI"
+	StateClosed             = "CLOSED"
+	StateCancelled          = "CANCELLED"
+	StateDelinquent         = "DELINQUENT"
+	StateDefaulted          = "DEFAULTED"
+)
+
+// Order states
+const (
+	OrderStatusCreated   = "CREATED"
+	OrderStatusFunding   = "FUNDING"
+	OrderStatusFunded    = "FUNDED"
+	OrderStatusCancelled = "CANCELLED"
+	OrderStatusRejected  = "REJECTED"
+)
+
+// Offer states
+const (
+	OfferStatusPending  = "PENDING"
+	OfferStatusAccepted = "ACCEPTED"
+	OfferStatusExpired  = "EXPIRED"
+	OfferStatusRejected = "REJECTED"
+)
+
+var (
+	ErrOrderNotFound       = errors.New("lending: order not found")
+	ErrOfferNotFound       = errors.New("lending: offer not found")
+	ErrOfferExpired        = errors.New("lending: offer has expired")
+	ErrOfferNotPending     = errors.New("lending: offer is not in pending status")
+	ErrLoanNotFound        = errors.New("lending: loan not found")
+	ErrExposureCapExceeded = errors.New("lending: customer exposure cap exceeded")
+	ErrInvalidTenor        = errors.New("lending: requested tenor is not in allowed tenors")
+	ErrOrderAlreadyFunded  = errors.New("lending: order is already funded")
+	ErrMerchantNotFound    = errors.New("lending: merchant not found")
+)
+
+// Merchant model
+type Merchant struct {
+	ID         string    `json:"id"`
+	Name       string    `json:"name"`
+	Category   string    `json:"category"`
+	Rating     float64   `json:"rating"`
+	Secret     string    `json:"secret"`
+	ReturnRate float64   `json:"return_rate"`
+	Source     string    `json:"source"`
+	CreatedAt  time.Time `json:"created_at"`
+}
+
+// Order model
+type Order struct {
+	ID         int64       `json:"id"`
+	OrderID    string      `json:"order_id"`
+	MerchantID string      `json:"merchant_id"`
+	CustomerID string      `json:"customer_id"`
+	Amount     money.Money `json:"amount"` // in paise
+	Status     string      `json:"status"`
+	Source     string      `json:"source"`
+	CreatedAt  time.Time   `json:"created_at"`
+}
+
+// OfferTerms contains the approved terms and choices
+type OfferTerms struct {
+	FinancedAmount   money.Money          `json:"financed_amount"`
+	DownPayment      money.Money          `json:"down_payment"`
+	Tier             int                  `json:"tier"`
+	InterestFreeDays int                  `json:"interest_free_days"`
+	InterestFreeEnd  string               `json:"interest_free_end"`
+	AnnualRateBps    money.RateBps        `json:"annual_rate_bps"`
+	AllowedTenors    []int                `json:"allowed_tenors"`
+	Offers           []pricing.TenorOffer `json:"offers"`
+	Reasons          []string             `json:"reasons"`
+}
+
+// Offer model
+type Offer struct {
+	ID         string     `json:"id"`
+	OrderID    string     `json:"order_id"`
+	DecisionID int64      `json:"decision_id"`
+	Terms      OfferTerms `json:"terms"`
+	ExpiresAt  time.Time  `json:"expires_at"`
+	Status     string     `json:"status"`
+	Source     string     `json:"source"`
+	CreatedAt  time.Time  `json:"created_at"`
+}
+
+// Loan model
+type Loan struct {
+	ID            int64         `json:"id"`
+	OrderID       string        `json:"order_id"`
+	CustomerID    string        `json:"customer_id"`
+	MerchantID    string        `json:"merchant_id"`
+	Principal     money.Money   `json:"principal"` // financed amount in paise
+	DownPayment   money.Money   `json:"down_payment"`
+	MDR           money.Money   `json:"mdr"`
+	Tier          int           `json:"tier"`
+	FreeDays      int           `json:"free_days"`
+	FreeEndDate   time.Time     `json:"free_end_date"`
+	AnnualRateBps money.RateBps `json:"annual_rate_bps"`
+	TenorMonths   int           `json:"tenor_months"`
+	State         string        `json:"state"`
+	DisbursedAt   *time.Time    `json:"disbursed_at,omitempty"`
+	Source        string        `json:"source"`
+	CreatedAt     time.Time     `json:"created_at"`
+}
+
+// OutboxEvent model
+type OutboxEvent struct {
+	ID          int64           `json:"id"`
+	Topic       string          `json:"topic"`
+	EventKey    string          `json:"event_key"`
+	Payload     json.RawMessage `json:"payload"`
+	CreatedAt   time.Time       `json:"created_at"`
+	PublishedAt *time.Time      `json:"published_at,omitempty"`
+}
+
+// LedgerClient executes postings against the double-entry ledger service
+type LedgerClient interface {
+	PostDisbursement(ctx context.Context, key string, customerID, merchantID string, financed, mdr, payout money.Money) error
+}
+
+// HTTPLedgerClient calls ledger-service over HTTP
+type HTTPLedgerClient struct {
+	baseURL    string
+	httpClient *http.Client
+}
+
+func NewHTTPLedgerClient(baseURL string) *HTTPLedgerClient {
+	return &HTTPLedgerClient{
+		baseURL: strings.TrimRight(baseURL, "/"),
+		httpClient: &http.Client{
+			Timeout: 5 * time.Second,
+		},
+	}
+}
+
+func (c *HTTPLedgerClient) PostDisbursement(ctx context.Context, key string, customerID, merchantID string, financed, mdr, payout money.Money) error {
+	reqBody := ledger.PostingRequest{
+		IdempotencyKey: key,
+		Description:    "loan funded disbursement",
+		Entries: []ledger.EntryRequest{
+			{AccountType: ledger.AccountTypeCustomerPrincipalReceivable, OwnerID: customerID, Debit: financed, Credit: 0},
+			{AccountType: ledger.AccountTypeMerchantPayable, OwnerID: merchantID, Debit: 0, Credit: payout},
+			{AccountType: ledger.AccountTypeMDRIncome, OwnerID: "platform", Debit: 0, Credit: mdr},
+		},
+	}
+
+	data, err := json.Marshal(reqBody)
+	if err != nil {
+		return err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/v1/postings", strings.NewReader(string(data)))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("ledger request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+		return fmt.Errorf("ledger returned status %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// DirectLedgerClient directly calls an in-process ledger.Store (useful for testing)
+type DirectLedgerClient struct {
+	store ledger.Store
+}
+
+func NewDirectLedgerClient(store ledger.Store) *DirectLedgerClient {
+	return &DirectLedgerClient{store: store}
+}
+
+func (c *DirectLedgerClient) PostDisbursement(ctx context.Context, key string, customerID, merchantID string, financed, mdr, payout money.Money) error {
+	req := ledger.PostingRequest{
+		IdempotencyKey: key,
+		Description:    "loan funded disbursement",
+		Entries: []ledger.EntryRequest{
+			{AccountType: ledger.AccountTypeCustomerPrincipalReceivable, OwnerID: customerID, Debit: financed, Credit: 0},
+			{AccountType: ledger.AccountTypeMerchantPayable, OwnerID: merchantID, Debit: 0, Credit: payout},
+			{AccountType: ledger.AccountTypeMDRIncome, OwnerID: "platform", Debit: 0, Credit: mdr},
+		},
+	}
+	_, _, err := c.store.RecordPosting(ctx, req)
+	return err
+}
+
+// Store abstracts lending_db persistence
+type Store interface {
+	CreateMerchant(ctx context.Context, m Merchant) error
+	GetMerchant(ctx context.Context, id string) (*Merchant, error)
+
+	CreateOrder(ctx context.Context, o Order) error
+	GetOrder(ctx context.Context, orderID string) (*Order, error)
+	UpdateOrderStatus(ctx context.Context, orderID, status string) error
+
+	CreateOffer(ctx context.Context, off Offer) error
+	GetOffer(ctx context.Context, offerID string) (*Offer, error)
+	UpdateOfferStatus(ctx context.Context, offerID, status string) error
+
+	CreatePendingLoan(ctx context.Context, loan Loan) (*Loan, error)
+	GetLoan(ctx context.Context, loanID int64) (*Loan, error)
+	GetLoanByOrderID(ctx context.Context, orderID string) (*Loan, error)
+	ActivateLoan(ctx context.Context, loanID int64, disbursedAt time.Time, outboxPayload []byte) error
+	GetPendingFundingLoans(ctx context.Context) ([]*Loan, error)
+
+	GetCustomerExposure(ctx context.Context, customerID string) (money.Money, error)
+	LockAndCheckExposure(ctx context.Context, customerID string, additionalAmount, exposureCap money.Money) (bool, money.Money, error)
+	CommitExposureIncrease(ctx context.Context, customerID string, amount money.Money) error
+
+	GetOutboxEvents(ctx context.Context, topic string) ([]OutboxEvent, error)
+}
+
+// PGStore implements Store backed by PostgreSQL (lending_db)
+type PGStore struct {
+	pool *pgxpool.Pool
+}
+
+func NewPGStore(pool *pgxpool.Pool) *PGStore {
+	return &PGStore{pool: pool}
+}
+
+func (s *PGStore) CreateMerchant(ctx context.Context, m Merchant) error {
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO merchants (id, name, category, rating, secret, return_rate, source)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		ON CONFLICT (id) DO UPDATE SET
+			name = EXCLUDED.name,
+			rating = EXCLUDED.rating,
+			secret = EXCLUDED.secret,
+			return_rate = EXCLUDED.return_rate
+	`, m.ID, m.Name, m.Category, m.Rating, m.Secret, m.ReturnRate, "run")
+	return err
+}
+
+func (s *PGStore) GetMerchant(ctx context.Context, id string) (*Merchant, error) {
+	row := s.pool.QueryRow(ctx, `
+		SELECT id, name, category, rating, secret, return_rate, source, created_at
+		FROM merchants WHERE id = $1
+	`, id)
+	var m Merchant
+	err := row.Scan(&m.ID, &m.Name, &m.Category, &m.Rating, &m.Secret, &m.ReturnRate, &m.Source, &m.CreatedAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrMerchantNotFound
+		}
+		return nil, err
+	}
+	return &m, nil
+}
+
+func (s *PGStore) CreateOrder(ctx context.Context, o Order) error {
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO orders (order_id, merchant_id, customer_id, amount, status, source)
+		VALUES ($1, $2, $3, $4, $5, $6)
+		ON CONFLICT (order_id) DO NOTHING
+	`, o.OrderID, o.MerchantID, o.CustomerID, int64(o.Amount), o.Status, "run")
+	return err
+}
+
+func (s *PGStore) GetOrder(ctx context.Context, orderID string) (*Order, error) {
+	row := s.pool.QueryRow(ctx, `
+		SELECT id, order_id, merchant_id, customer_id, amount, status, source, created_at
+		FROM orders WHERE order_id = $1
+	`, orderID)
+	var o Order
+	var amt int64
+	err := row.Scan(&o.ID, &o.OrderID, &o.MerchantID, &o.CustomerID, &amt, &o.Status, &o.Source, &o.CreatedAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrOrderNotFound
+		}
+		return nil, err
+	}
+	o.Amount = money.Money(amt)
+	return &o, nil
+}
+
+func (s *PGStore) UpdateOrderStatus(ctx context.Context, orderID, status string) error {
+	_, err := s.pool.Exec(ctx, `UPDATE orders SET status = $1 WHERE order_id = $2`, status, orderID)
+	return err
+}
+
+func (s *PGStore) CreateOffer(ctx context.Context, off Offer) error {
+	termsJSON, err := json.Marshal(off.Terms)
+	if err != nil {
+		return err
+	}
+	_, err = s.pool.Exec(ctx, `
+		INSERT INTO offers (id, order_id, decision_id, terms_json, expires_at, status, source)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		ON CONFLICT (id) DO NOTHING
+	`, off.ID, off.OrderID, off.DecisionID, termsJSON, off.ExpiresAt, off.Status, "run")
+	return err
+}
+
+func (s *PGStore) GetOffer(ctx context.Context, offerID string) (*Offer, error) {
+	row := s.pool.QueryRow(ctx, `
+		SELECT id, order_id, decision_id, terms_json, expires_at, status, source, created_at
+		FROM offers WHERE id = $1
+	`, offerID)
+	var off Offer
+	var termsJSON []byte
+	err := row.Scan(&off.ID, &off.OrderID, &off.DecisionID, &termsJSON, &off.ExpiresAt, &off.Status, &off.Source, &off.CreatedAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrOfferNotFound
+		}
+		return nil, err
+	}
+	if err := json.Unmarshal(termsJSON, &off.Terms); err != nil {
+		return nil, fmt.Errorf("unmarshal offer terms: %w", err)
+	}
+	return &off, nil
+}
+
+func (s *PGStore) UpdateOfferStatus(ctx context.Context, offerID, status string) error {
+	_, err := s.pool.Exec(ctx, `UPDATE offers SET status = $1 WHERE id = $2`, status, offerID)
+	return err
+}
+
+func (s *PGStore) CreatePendingLoan(ctx context.Context, loan Loan) (*Loan, error) {
+	row := s.pool.QueryRow(ctx, `
+		INSERT INTO loans (
+			order_id, customer_id, merchant_id, principal, down_payment,
+			mdr, tier, free_days, free_end_date, annual_rate_bps,
+			tenor_months, state, source
+		) VALUES (
+			$1, $2, $3, $4, $5,
+			$6, $7, $8, $9, $10,
+			$11, $12, $13
+		)
+		ON CONFLICT (order_id) DO UPDATE SET
+			state = loans.state
+		RETURNING id, order_id, customer_id, merchant_id, principal, down_payment,
+		          mdr, tier, free_days, free_end_date, annual_rate_bps, tenor_months,
+		          state, disbursed_at, source, created_at
+	`,
+		loan.OrderID, loan.CustomerID, loan.MerchantID, int64(loan.Principal), int64(loan.DownPayment),
+		int64(loan.MDR), loan.Tier, loan.FreeDays, loan.FreeEndDate, int(loan.AnnualRateBps),
+		loan.TenorMonths, StatePendingFunding, "run",
+	)
+
+	var res Loan
+	var principal, downPayment, mdr int64
+	var rateBps int
+	err := row.Scan(
+		&res.ID, &res.OrderID, &res.CustomerID, &res.MerchantID, &principal, &downPayment,
+		&mdr, &res.Tier, &res.FreeDays, &res.FreeEndDate, &rateBps, &res.TenorMonths,
+		&res.State, &res.DisbursedAt, &res.Source, &res.CreatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	res.Principal = money.Money(principal)
+	res.DownPayment = money.Money(downPayment)
+	res.MDR = money.Money(mdr)
+	res.AnnualRateBps = money.RateBps(rateBps)
+	return &res, nil
+}
+
+func (s *PGStore) GetLoan(ctx context.Context, loanID int64) (*Loan, error) {
+	row := s.pool.QueryRow(ctx, `
+		SELECT id, order_id, customer_id, merchant_id, principal, down_payment,
+		       mdr, tier, free_days, free_end_date, annual_rate_bps, tenor_months,
+		       state, disbursed_at, source, created_at
+		FROM loans WHERE id = $1
+	`, loanID)
+
+	var res Loan
+	var principal, downPayment, mdr int64
+	var rateBps int
+	err := row.Scan(
+		&res.ID, &res.OrderID, &res.CustomerID, &res.MerchantID, &principal, &downPayment,
+		&mdr, &res.Tier, &res.FreeDays, &res.FreeEndDate, &rateBps, &res.TenorMonths,
+		&res.State, &res.DisbursedAt, &res.Source, &res.CreatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrLoanNotFound
+		}
+		return nil, err
+	}
+	res.Principal = money.Money(principal)
+	res.DownPayment = money.Money(downPayment)
+	res.MDR = money.Money(mdr)
+	res.AnnualRateBps = money.RateBps(rateBps)
+	return &res, nil
+}
+
+func (s *PGStore) GetLoanByOrderID(ctx context.Context, orderID string) (*Loan, error) {
+	row := s.pool.QueryRow(ctx, `
+		SELECT id, order_id, customer_id, merchant_id, principal, down_payment,
+		       mdr, tier, free_days, free_end_date, annual_rate_bps, tenor_months,
+		       state, disbursed_at, source, created_at
+		FROM loans WHERE order_id = $1
+	`, orderID)
+
+	var res Loan
+	var principal, downPayment, mdr int64
+	var rateBps int
+	err := row.Scan(
+		&res.ID, &res.OrderID, &res.CustomerID, &res.MerchantID, &principal, &downPayment,
+		&mdr, &res.Tier, &res.FreeDays, &res.FreeEndDate, &rateBps, &res.TenorMonths,
+		&res.State, &res.DisbursedAt, &res.Source, &res.CreatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrLoanNotFound
+		}
+		return nil, err
+	}
+	res.Principal = money.Money(principal)
+	res.DownPayment = money.Money(downPayment)
+	res.MDR = money.Money(mdr)
+	res.AnnualRateBps = money.RateBps(rateBps)
+	return &res, nil
+}
+
+func (s *PGStore) ActivateLoan(ctx context.Context, loanID int64, disbursedAt time.Time, outboxPayload []byte) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	var orderID string
+	err = tx.QueryRow(ctx, `
+		UPDATE loans
+		SET state = $1, disbursed_at = $2
+		WHERE id = $3
+		RETURNING order_id
+	`, StateActiveInterestFree, disbursedAt, loanID).Scan(&orderID)
+	if err != nil {
+		return err
+	}
+
+	_, err = tx.Exec(ctx, `UPDATE orders SET status = $1 WHERE order_id = $2`, OrderStatusFunded, orderID)
+	if err != nil {
+		return err
+	}
+
+	// Insert loan.created outbox event
+	_, err = tx.Exec(ctx, `
+		INSERT INTO outbox (topic, event_key, payload)
+		VALUES ($1, $2, $3)
+	`, "loan.events", fmt.Sprintf("%d", loanID), outboxPayload)
+	if err != nil {
+		return err
+	}
+
+	return tx.Commit(ctx)
+}
+
+func (s *PGStore) GetPendingFundingLoans(ctx context.Context) ([]*Loan, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, order_id, customer_id, merchant_id, principal, down_payment,
+		       mdr, tier, free_days, free_end_date, annual_rate_bps, tenor_months,
+		       state, disbursed_at, source, created_at
+		FROM loans
+		WHERE state = $1
+		ORDER BY id ASC
+	`, StatePendingFunding)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var result []*Loan
+	for rows.Next() {
+		var res Loan
+		var principal, downPayment, mdr int64
+		var rateBps int
+		err := rows.Scan(
+			&res.ID, &res.OrderID, &res.CustomerID, &res.MerchantID, &principal, &downPayment,
+			&mdr, &res.Tier, &res.FreeDays, &res.FreeEndDate, &rateBps, &res.TenorMonths,
+			&res.State, &res.DisbursedAt, &res.Source, &res.CreatedAt,
+		)
+		if err != nil {
+			return nil, err
+		}
+		res.Principal = money.Money(principal)
+		res.DownPayment = money.Money(downPayment)
+		res.MDR = money.Money(mdr)
+		res.AnnualRateBps = money.RateBps(rateBps)
+		result = append(result, &res)
+	}
+	return result, nil
+}
+
+func (s *PGStore) GetCustomerExposure(ctx context.Context, customerID string) (money.Money, error) {
+	row := s.pool.QueryRow(ctx, `
+		SELECT outstanding_principal
+		FROM customer_exposure
+		WHERE customer_id = $1
+	`, customerID)
+	var exp int64
+	if err := row.Scan(&exp); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	return money.Money(exp), nil
+}
+
+func (s *PGStore) LockAndCheckExposure(ctx context.Context, customerID string, additionalAmount, exposureCap money.Money) (bool, money.Money, error) {
+	// First ensure row exists
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO customer_exposure (customer_id, outstanding_principal, source)
+		VALUES ($1, 0, 'run')
+		ON CONFLICT (customer_id) DO NOTHING
+	`, customerID)
+	if err != nil {
+		return false, 0, err
+	}
+
+	// Lock row for update
+	row := s.pool.QueryRow(ctx, `
+		SELECT outstanding_principal
+		FROM customer_exposure
+		WHERE customer_id = $1
+		FOR UPDATE
+	`, customerID)
+
+	var currentExp int64
+	if err := row.Scan(&currentExp); err != nil {
+		return false, 0, err
+	}
+
+	curr := money.Money(currentExp)
+	if curr+additionalAmount > exposureCap {
+		return false, curr, nil
+	}
+	return true, curr, nil
+}
+
+func (s *PGStore) CommitExposureIncrease(ctx context.Context, customerID string, amount money.Money) error {
+	_, err := s.pool.Exec(ctx, `
+		UPDATE customer_exposure
+		SET outstanding_principal = outstanding_principal + $1, updated_at = NOW()
+		WHERE customer_id = $2
+	`, int64(amount), customerID)
+	return err
+}
+
+func (s *PGStore) GetOutboxEvents(ctx context.Context, topic string) ([]OutboxEvent, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, topic, event_key, payload, created_at, published_at
+		FROM outbox
+		WHERE topic = $1
+		ORDER BY id ASC
+	`, topic)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var events []OutboxEvent
+	for rows.Next() {
+		var e OutboxEvent
+		if err := rows.Scan(&e.ID, &e.Topic, &e.EventKey, &e.Payload, &e.CreatedAt, &e.PublishedAt); err != nil {
+			return nil, err
+		}
+		events = append(events, e)
+	}
+	return events, nil
+}
+
+// MemStore implements in-memory Store for unit tests and crash simulation
+type MemStore struct {
+	mu          sync.Mutex
+	merchants   map[string]*Merchant
+	orders      map[string]*Order
+	offers      map[string]*Offer
+	loans       map[int64]*Loan
+	loansByOrd  map[string]*Loan
+	exposure    map[string]money.Money
+	outbox      []OutboxEvent
+	nextLoanID  int64
+	nextEventID int64
+}
+
+func NewMemStore() *MemStore {
+	return &MemStore{
+		merchants:   make(map[string]*Merchant),
+		orders:      make(map[string]*Order),
+		offers:      make(map[string]*Offer),
+		loans:       make(map[int64]*Loan),
+		loansByOrd:  make(map[string]*Loan),
+		exposure:    make(map[string]money.Money),
+		nextLoanID:  1,
+		nextEventID: 1,
+	}
+}
+
+func (m *MemStore) CreateMerchant(_ context.Context, merch Merchant) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	mCopy := merch
+	m.merchants[merch.ID] = &mCopy
+	return nil
+}
+
+func (m *MemStore) GetMerchant(_ context.Context, id string) (*Merchant, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	merch, ok := m.merchants[id]
+	if !ok {
+		return nil, ErrMerchantNotFound
+	}
+	mCopy := *merch
+	return &mCopy, nil
+}
+
+func (m *MemStore) CreateOrder(_ context.Context, o Order) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	oCopy := o
+	m.orders[o.OrderID] = &oCopy
+	return nil
+}
+
+func (m *MemStore) GetOrder(_ context.Context, orderID string) (*Order, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ord, ok := m.orders[orderID]
+	if !ok {
+		return nil, ErrOrderNotFound
+	}
+	oCopy := *ord
+	return &oCopy, nil
+}
+
+func (m *MemStore) UpdateOrderStatus(_ context.Context, orderID, status string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ord, ok := m.orders[orderID]
+	if !ok {
+		return ErrOrderNotFound
+	}
+	ord.Status = status
+	return nil
+}
+
+func (m *MemStore) CreateOffer(_ context.Context, off Offer) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	offCopy := off
+	m.offers[off.ID] = &offCopy
+	return nil
+}
+
+func (m *MemStore) GetOffer(_ context.Context, offerID string) (*Offer, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	off, ok := m.offers[offerID]
+	if !ok {
+		return nil, ErrOfferNotFound
+	}
+	offCopy := *off
+	return &offCopy, nil
+}
+
+func (m *MemStore) UpdateOfferStatus(_ context.Context, offerID, status string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	off, ok := m.offers[offerID]
+	if !ok {
+		return ErrOfferNotFound
+	}
+	off.Status = status
+	return nil
+}
+
+func (m *MemStore) CreatePendingLoan(_ context.Context, loan Loan) (*Loan, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if existing, ok := m.loansByOrd[loan.OrderID]; ok {
+		eCopy := *existing
+		return &eCopy, nil
+	}
+	loanCopy := loan
+	loanCopy.ID = m.nextLoanID
+	m.nextLoanID++
+	loanCopy.State = StatePendingFunding
+	loanCopy.CreatedAt = time.Now().UTC()
+	m.loans[loanCopy.ID] = &loanCopy
+	m.loansByOrd[loanCopy.OrderID] = &loanCopy
+
+	lCopy := loanCopy
+	return &lCopy, nil
+}
+
+func (m *MemStore) GetLoan(_ context.Context, loanID int64) (*Loan, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	l, ok := m.loans[loanID]
+	if !ok {
+		return nil, ErrLoanNotFound
+	}
+	lCopy := *l
+	return &lCopy, nil
+}
+
+func (m *MemStore) GetLoanByOrderID(_ context.Context, orderID string) (*Loan, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	l, ok := m.loansByOrd[orderID]
+	if !ok {
+		return nil, ErrLoanNotFound
+	}
+	lCopy := *l
+	return &lCopy, nil
+}
+
+func (m *MemStore) ActivateLoan(_ context.Context, loanID int64, disbursedAt time.Time, outboxPayload []byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	l, ok := m.loans[loanID]
+	if !ok {
+		return ErrLoanNotFound
+	}
+	l.State = StateActiveInterestFree
+	l.DisbursedAt = &disbursedAt
+
+	if ord, ok := m.orders[l.OrderID]; ok {
+		ord.Status = OrderStatusFunded
+	}
+
+	m.outbox = append(m.outbox, OutboxEvent{
+		ID:        m.nextEventID,
+		Topic:     "loan.events",
+		EventKey:  fmt.Sprintf("%d", loanID),
+		Payload:   outboxPayload,
+		CreatedAt: disbursedAt,
+	})
+	m.nextEventID++
+	return nil
+}
+
+func (m *MemStore) GetPendingFundingLoans(_ context.Context) ([]*Loan, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var pending []*Loan
+	for _, l := range m.loans {
+		if l.State == StatePendingFunding {
+			lCopy := *l
+			pending = append(pending, &lCopy)
+		}
+	}
+	return pending, nil
+}
+
+func (m *MemStore) GetCustomerExposure(_ context.Context, customerID string) (money.Money, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.exposure[customerID], nil
+}
+
+func (m *MemStore) LockAndCheckExposure(_ context.Context, customerID string, additionalAmount, exposureCap money.Money) (bool, money.Money, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	curr := m.exposure[customerID]
+	if curr+additionalAmount > exposureCap {
+		return false, curr, nil
+	}
+	return true, curr, nil
+}
+
+func (m *MemStore) CommitExposureIncrease(_ context.Context, customerID string, amount money.Money) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.exposure[customerID] += amount
+	return nil
+}
+
+func (m *MemStore) GetOutboxEvents(_ context.Context, topic string) ([]OutboxEvent, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var evs []OutboxEvent
+	for _, e := range m.outbox {
+		if e.Topic == topic {
+			evs = append(evs, e)
+		}
+	}
+	return evs, nil
+}
+
+// Service manages orders, offers, loans, exposure lock, and the funding saga
+type Service struct {
+	store        Store
+	ledgerClient LedgerClient
+	clock        simclock.Clock
+	defaultCap   money.Money
+}
+
+func NewService(store Store, ledgerClient LedgerClient, clock simclock.Clock) *Service {
+	if clock == nil {
+		clock = simclock.NewFixedClock(time.Now().UTC())
+	}
+	return &Service{
+		store:        store,
+		ledgerClient: ledgerClient,
+		clock:        clock,
+		defaultCap:   money.FromPaise(5000000), // Rs 50,000 default exposure cap
+	}
+}
+
+// AcceptOfferRequest is the payload from the shop per Spec Section 6.2
+type AcceptOfferRequest struct {
+	OrderID     string `json:"order_id"`
+	TenorMonths int    `json:"tenor_months"`
+}
+
+// AcceptOfferResponse is returned upon funding per Spec Section 6.2
+type AcceptOfferResponse struct {
+	LoanID           int64         `json:"loan_id"`
+	OrderID          string        `json:"order_id"`
+	CustomerID       string        `json:"customer_id"`
+	Principal        money.Money   `json:"principal"`
+	DownPayment      money.Money   `json:"down_payment"`
+	State            string        `json:"state"`
+	InterestFreeDays int           `json:"interest_free_days"`
+	FreeEndDate      string        `json:"free_end_date"`
+	TenorMonths      int           `json:"tenor_months"`
+	AnnualRateBps    money.RateBps `json:"annual_rate_bps"`
+}
+
+// AcceptOffer executes the 3-step funding saga per Spec Section 10:
+// 1. Validate offer & lock exposure, write PENDING_FUNDING loan in lending_db
+// 2. Post disbursement entries to ledger-service with key "loan_{id}:disburse"
+// 3. Mark loan ACTIVE_INTEREST_FREE and write loan.created event to outbox
+func (s *Service) AcceptOffer(ctx context.Context, offerID string, req AcceptOfferRequest) (*AcceptOfferResponse, error) {
+	if strings.TrimSpace(req.OrderID) == "" {
+		return nil, errors.New("order_id is required")
+	}
+
+	offer, err := s.store.GetOffer(ctx, offerID)
+	if err != nil {
+		return nil, err
+	}
+	if offer.OrderID != req.OrderID {
+		return nil, errors.New("offer does not belong to specified order")
+	}
+
+	// Idempotency: if loan already exists for this order
+	existingLoan, err := s.store.GetLoanByOrderID(ctx, req.OrderID)
+	if err == nil && existingLoan != nil {
+		if existingLoan.State == StateActiveInterestFree {
+			return &AcceptOfferResponse{
+				LoanID:           existingLoan.ID,
+				OrderID:          existingLoan.OrderID,
+				CustomerID:       existingLoan.CustomerID,
+				Principal:        existingLoan.Principal,
+				DownPayment:      existingLoan.DownPayment,
+				State:            existingLoan.State,
+				InterestFreeDays: existingLoan.FreeDays,
+				FreeEndDate:      existingLoan.FreeEndDate.Format("2006-01-02"),
+				TenorMonths:      existingLoan.TenorMonths,
+				AnnualRateBps:    existingLoan.AnnualRateBps,
+			}, nil
+		}
+		// If loan is in PENDING_FUNDING, proceed to finish funding steps (recovery)
+		if existingLoan.State == StatePendingFunding {
+			return s.completeFunding(ctx, existingLoan)
+		}
+	}
+
+	// Check offer status
+	if offer.Status != OfferStatusPending {
+		return nil, ErrOfferNotPending
+	}
+
+	// Check offer expiration against current time
+	now := s.clock.Now(ctx)
+	if !offer.ExpiresAt.IsZero() && now.After(offer.ExpiresAt) {
+		_ = s.store.UpdateOfferStatus(ctx, offerID, OfferStatusExpired)
+		return nil, ErrOfferExpired
+	}
+
+	// Validate requested tenor is allowed
+	tenorAllowed := false
+	for _, t := range offer.Terms.AllowedTenors {
+		if t == req.TenorMonths {
+			tenorAllowed = true
+			break
+		}
+	}
+	if !tenorAllowed {
+		return nil, ErrInvalidTenor
+	}
+
+	order, err := s.store.GetOrder(ctx, req.OrderID)
+	if err != nil {
+		return nil, err
+	}
+
+	// Concurrency lock: lock and re-check customer exposure under SELECT FOR UPDATE
+	financedAmount := offer.Terms.FinancedAmount
+	ok, _, err := s.store.LockAndCheckExposure(ctx, order.CustomerID, financedAmount, s.defaultCap)
+	if err != nil {
+		return nil, fmt.Errorf("check exposure: %w", err)
+	}
+	if !ok {
+		return nil, ErrExposureCapExceeded
+	}
+
+	// Compute MDR: 4% of financed amount per Spec Section 2.8
+	// mdr = round(financed * 400 / 10000)
+	mdrVal, _ := money.RoundDiv(int64(financedAmount)*400, 10000)
+	mdr := money.Money(mdrVal)
+
+	// Free end date
+	freeEndDate := now.AddDate(0, 0, offer.Terms.InterestFreeDays)
+
+	// Step 1: Write PENDING_FUNDING loan in lending_db
+	pendingLoan := Loan{
+		OrderID:       req.OrderID,
+		CustomerID:    order.CustomerID,
+		MerchantID:    order.MerchantID,
+		Principal:     financedAmount,
+		DownPayment:   offer.Terms.DownPayment,
+		MDR:           mdr,
+		Tier:          offer.Terms.Tier,
+		FreeDays:      offer.Terms.InterestFreeDays,
+		FreeEndDate:   freeEndDate,
+		AnnualRateBps: offer.Terms.AnnualRateBps,
+		TenorMonths:   req.TenorMonths,
+		State:         StatePendingFunding,
+		Source:        "run",
+	}
+
+	loan, err := s.store.CreatePendingLoan(ctx, pendingLoan)
+	if err != nil {
+		return nil, fmt.Errorf("create pending loan: %w", err)
+	}
+
+	// Update order to FUNDING and offer to ACCEPTED
+	_ = s.store.UpdateOrderStatus(ctx, order.OrderID, OrderStatusFunding)
+	_ = s.store.UpdateOfferStatus(ctx, offer.ID, OfferStatusAccepted)
+	_ = s.store.CommitExposureIncrease(ctx, order.CustomerID, financedAmount)
+
+	return s.completeFunding(ctx, loan)
+}
+
+// completeFunding executes steps 2 and 3 of the funding saga.
+// Can be called immediately or by the recovery worker after a crash.
+func (s *Service) completeFunding(ctx context.Context, loan *Loan) (*AcceptOfferResponse, error) {
+	payout := loan.Principal - loan.MDR
+	idempotencyKey := fmt.Sprintf("loan_%d:disburse", loan.ID)
+
+	// Step 2: Post disbursement to ledger-service
+	err := s.ledgerClient.PostDisbursement(
+		ctx,
+		idempotencyKey,
+		loan.CustomerID,
+		loan.MerchantID,
+		loan.Principal,
+		loan.MDR,
+		payout,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("disbursement posting failed: %w", err)
+	}
+
+	// Step 3: Advance loan to ACTIVE_INTEREST_FREE and record outbox event
+	now := s.clock.Now(ctx)
+	outboxPayload, _ := json.Marshal(map[string]any{
+		"event":           "loan.created",
+		"loan_id":         loan.ID,
+		"order_id":        loan.OrderID,
+		"customer_id":     loan.CustomerID,
+		"merchant_id":     loan.MerchantID,
+		"principal":       loan.Principal,
+		"down_payment":    loan.DownPayment,
+		"tier":            loan.Tier,
+		"free_days":       loan.FreeDays,
+		"free_end_date":   loan.FreeEndDate.Format("2006-01-02"),
+		"annual_rate_bps": loan.AnnualRateBps,
+		"tenor_months":    loan.TenorMonths,
+		"state":           StateActiveInterestFree,
+		"created_at":      now,
+	})
+
+	if err := s.store.ActivateLoan(ctx, loan.ID, now, outboxPayload); err != nil {
+		return nil, fmt.Errorf("activate loan: %w", err)
+	}
+
+	return &AcceptOfferResponse{
+		LoanID:           loan.ID,
+		OrderID:          loan.OrderID,
+		CustomerID:       loan.CustomerID,
+		Principal:        loan.Principal,
+		DownPayment:      loan.DownPayment,
+		State:            StateActiveInterestFree,
+		InterestFreeDays: loan.FreeDays,
+		FreeEndDate:      loan.FreeEndDate.Format("2006-01-02"),
+		TenorMonths:      loan.TenorMonths,
+		AnnualRateBps:    loan.AnnualRateBps,
+	}, nil
+}
+
+// RecoverPendingLoans finds all loans stuck in PENDING_FUNDING and repairs them
+func (s *Service) RecoverPendingLoans(ctx context.Context) (int, error) {
+	pending, err := s.store.GetPendingFundingLoans(ctx)
+	if err != nil {
+		return 0, err
+	}
+
+	recovered := 0
+	for _, l := range pending {
+		if _, err := s.completeFunding(ctx, l); err != nil {
+			return recovered, fmt.Errorf("failed to recover loan %d: %w", l.ID, err)
+		}
+		recovered++
+	}
+	return recovered, nil
+}
+
+// Routes builds HTTP router for loan-service endpoints
+func (s *Service) Routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", s.handleHealth)
+	mux.HandleFunc("POST /v1/merchants", s.handleCreateMerchant)
+	mux.HandleFunc("POST /v1/orders", s.handleCreateOrder)
+	mux.HandleFunc("GET /v1/orders/{order_id}", s.handleGetOrder)
+	mux.HandleFunc("POST /v1/offers", s.handleCreateOffer)
+	mux.HandleFunc("GET /v1/offers/{offer_id}", s.handleGetOffer)
+	mux.HandleFunc("POST /v1/offers/{offer_id}/accept", s.handleAcceptOffer)
+	mux.HandleFunc("GET /v1/loans/{loan_id}", s.handleGetLoan)
+	mux.HandleFunc("GET /v1/exposure/{customer_id}", s.handleGetExposure)
+	mux.HandleFunc("POST /v1/loans/recover", s.handleRecoverLoans)
+	return mux
+}
+
+func (s *Service) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Service) handleCreateMerchant(w http.ResponseWriter, r *http.Request) {
+	var m Merchant
+	if err := json.NewDecoder(r.Body).Decode(&m); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := s.store.CreateMerchant(r.Context(), m); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusCreated, m)
+}
+
+func (s *Service) handleCreateOrder(w http.ResponseWriter, r *http.Request) {
+	var o Order
+	if err := json.NewDecoder(r.Body).Decode(&o); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := s.store.CreateOrder(r.Context(), o); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusCreated, o)
+}
+
+func (s *Service) handleGetOrder(w http.ResponseWriter, r *http.Request) {
+	orderID := r.PathValue("order_id")
+	o, err := s.store.GetOrder(r.Context(), orderID)
+	if err != nil {
+		if errors.Is(err, ErrOrderNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "order not found"})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, o)
+}
+
+func (s *Service) handleCreateOffer(w http.ResponseWriter, r *http.Request) {
+	var off Offer
+	if err := json.NewDecoder(r.Body).Decode(&off); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := s.store.CreateOffer(r.Context(), off); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusCreated, off)
+}
+
+func (s *Service) handleGetOffer(w http.ResponseWriter, r *http.Request) {
+	offerID := r.PathValue("offer_id")
+	off, err := s.store.GetOffer(r.Context(), offerID)
+	if err != nil {
+		if errors.Is(err, ErrOfferNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "offer not found"})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, off)
+}
+
+func (s *Service) handleAcceptOffer(w http.ResponseWriter, r *http.Request) {
+	offerID := r.PathValue("offer_id")
+	var req AcceptOfferRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+
+	resp, err := s.AcceptOffer(r.Context(), offerID, req)
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrOfferExpired):
+			writeJSON(w, http.StatusGone, map[string]string{"error": err.Error()})
+		case errors.Is(err, ErrOfferNotFound):
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		case errors.Is(err, ErrExposureCapExceeded):
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
+		case errors.Is(err, ErrInvalidTenor):
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		default:
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		}
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, resp)
+}
+
+func (s *Service) handleGetLoan(w http.ResponseWriter, r *http.Request) {
+	loanIDStr := r.PathValue("loan_id")
+	var loanID int64
+	_, err := fmt.Sscanf(loanIDStr, "%d", &loanID)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid loan_id"})
+		return
+	}
+
+	loan, err := s.store.GetLoan(r.Context(), loanID)
+	if err != nil {
+		if errors.Is(err, ErrLoanNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "loan not found"})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, loan)
+}
+
+func (s *Service) handleGetExposure(w http.ResponseWriter, r *http.Request) {
+	customerID := r.PathValue("customer_id")
+	exp, err := s.store.GetCustomerExposure(r.Context(), customerID)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"customer_id": customerID, "exposure": exp})
+}
+
+func (s *Service) handleRecoverLoans(w http.ResponseWriter, r *http.Request) {
+	recovered, err := s.RecoverPendingLoans(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"recovered_count": recovered})
+}
+
+func writeJSON(w http.ResponseWriter, status int, data any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(data)
+}

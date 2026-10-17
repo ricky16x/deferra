@@ -44,6 +44,12 @@ migrate: ## Run database migrations
 		PGPASSWORD=postgres psql -h localhost -U postgres -d decision_db -f migrations/decision/001_init.sql 2>/dev/null || \
 		echo "decision_db not currently reachable; migration file prepared at migrations/decision/001_init.sql"; \
 	fi
+	@if [ -f migrations/lending/001_init.sql ]; then \
+		echo "Applying lending migrations..."; \
+		docker compose exec -T postgres psql -U postgres -d lending_db -f - < migrations/lending/001_init.sql 2>/dev/null || \
+		PGPASSWORD=postgres psql -h localhost -U postgres -d lending_db -f migrations/lending/001_init.sql 2>/dev/null || \
+		echo "lending_db not currently reachable; migration file prepared at migrations/lending/001_init.sql"; \
+	fi
 
 seed: ## Seed all databases
 	@echo "TODO: seed (Phase 9)"

@@ -125,5 +125,6 @@ make clean
 - [x] Phase 2: ledger-service and ledger_db (`internal/ledger`, `cmd/ledger-service`)
 - [x] Phase 3: bureau-service and bureau_db (`internal/bureau`, `cmd/bureau-service`)
 - [x] Phase 4: decision-engine, scorecard, pricing, and decision_db (`internal/scorecard`, `internal/pricing`, `cmd/decision-engine`)
-- [ ] Phase 5–14: See `docs/DEFERRA_SPEC.md` Section 17
+- [x] Phase 5: loan-service, lending_db, funding saga, exposure lock, outbox (`internal/lending`, `internal/simclock`, `cmd/loan-service`)
+- [ ] Phase 6–14: See `docs/DEFERRA_SPEC.md` Section 17
 
