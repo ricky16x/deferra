@@ -1,0 +1,25 @@
+# Private working files (not pushed)
+docs/DEFERRA_SPEC.md
+AGENTS.md
+
+# Generated data, snapshots and reports
+data/
+snapshots/
+reports/
+
+# Secrets and local config
+.env
+.env.*
+
+# Build output and Go artifacts
+bin/
+*.exe
+*.test
+*.out
+coverage.*
+
+# Logs, editor and OS files
+*.log
+.vscode/
+.idea/
+.DS_Store
