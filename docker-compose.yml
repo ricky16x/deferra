@@ -84,6 +84,59 @@ services:
       - ./scripts/create_topics.sh:/scripts/create_topics.sh:ro
     entrypoint: ["/bin/bash", "/scripts/create_topics.sh"]
     restart: "no"
+  # ============================================================
+  # ledger-service (owns ledger_db)
+  # ============================================================
+  ledger-service:
+    build:
+      context: .
+      args:
+        SERVICE: ledger-service
+    container_name: deferra-ledger-service
+    environment:
+      PORT: 8084
+      DATABASE_URL: postgres://ledger_svc:ledger_pass@postgres:5432/ledger_db?sslmode=disable
+    ports:
+      - "8084:8084"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # ============================================================
+  # bureau-service (owns bureau_db)
+  # ============================================================
+  bureau-service:
+    build:
+      context: .
+      args:
+        SERVICE: bureau-service
+    container_name: deferra-bureau-service
+    environment:
+      PORT: 8083
+      DATABASE_URL: postgres://bureau_svc:bureau_pass@postgres:5432/bureau_db?sslmode=disable
+    ports:
+      - "8083:8083"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # ============================================================
+  # decision-engine (owns decision_db)
+  # ============================================================
+  decision-engine:
+    build:
+      context: .
+      args:
+        SERVICE: decision-engine
+    container_name: deferra-decision-engine
+    environment:
+      PORT: 8082
+      DATABASE_URL: postgres://decision_svc:decision_pass@postgres:5432/decision_db?sslmode=disable
+    ports:
+      - "8082:8082"
+    depends_on:
+      postgres:
+        condition: service_healthy
 
 volumes:
   pg_data:

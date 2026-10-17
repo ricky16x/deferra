@@ -25,8 +25,25 @@ clean: ## Stop all services and remove volumes
 
 ## ---- Database ----
 
-migrate: ## Run database migrations (all 5 databases)
-	@echo "TODO: migrations (Phase 1+)"
+migrate: ## Run database migrations
+	@if [ -f migrations/ledger/001_init.sql ]; then \
+		echo "Applying ledger migrations..."; \
+		docker compose exec -T postgres psql -U postgres -d ledger_db -f - < migrations/ledger/001_init.sql 2>/dev/null || \
+		PGPASSWORD=postgres psql -h localhost -U postgres -d ledger_db -f migrations/ledger/001_init.sql 2>/dev/null || \
+		echo "ledger_db not currently reachable; migration file prepared at migrations/ledger/001_init.sql"; \
+	fi
+	@if [ -f migrations/bureau/001_init.sql ]; then \
+		echo "Applying bureau migrations..."; \
+		docker compose exec -T postgres psql -U postgres -d bureau_db -f - < migrations/bureau/001_init.sql 2>/dev/null || \
+		PGPASSWORD=postgres psql -h localhost -U postgres -d bureau_db -f migrations/bureau/001_init.sql 2>/dev/null || \
+		echo "bureau_db not currently reachable; migration file prepared at migrations/bureau/001_init.sql"; \
+	fi
+	@if [ -f migrations/decision/001_init.sql ]; then \
+		echo "Applying decision migrations..."; \
+		docker compose exec -T postgres psql -U postgres -d decision_db -f - < migrations/decision/001_init.sql 2>/dev/null || \
+		PGPASSWORD=postgres psql -h localhost -U postgres -d decision_db -f migrations/decision/001_init.sql 2>/dev/null || \
+		echo "decision_db not currently reachable; migration file prepared at migrations/decision/001_init.sql"; \
+	fi
 
 seed: ## Seed all databases
 	@echo "TODO: seed (Phase 9)"

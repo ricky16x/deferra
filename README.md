@@ -122,5 +122,8 @@ make clean
 
 - [x] Phase 0: Scaffold, Docker Compose, infra health checks
 - [x] Phase 1: Money library and EMI maths (`internal/money`)
-- [ ] Phase 2–14: See `docs/DEFERRA_SPEC.md` Section 17
+- [x] Phase 2: ledger-service and ledger_db (`internal/ledger`, `cmd/ledger-service`)
+- [x] Phase 3: bureau-service and bureau_db (`internal/bureau`, `cmd/bureau-service`)
+- [x] Phase 4: decision-engine, scorecard, pricing, and decision_db (`internal/scorecard`, `internal/pricing`, `cmd/decision-engine`)
+- [ ] Phase 5–14: See `docs/DEFERRA_SPEC.md` Section 17
 
