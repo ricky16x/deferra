@@ -106,4 +106,3 @@ func main() {
 		slog.Info("loan-service stopped")
 	}
 }
-

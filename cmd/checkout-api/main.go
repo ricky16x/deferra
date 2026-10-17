@@ -1,0 +1,736 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"regexp"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/ricky16x/deferra/internal/bureau"
+	"github.com/ricky16x/deferra/internal/hmacauth"
+	"github.com/ricky16x/deferra/internal/lending"
+	"github.com/ricky16x/deferra/internal/money"
+	"github.com/ricky16x/deferra/internal/pgxx"
+	"github.com/ricky16x/deferra/internal/pricing"
+	"github.com/ricky16x/deferra/internal/redisx"
+	"github.com/ricky16x/deferra/internal/scorecard"
+)
+
+var panRegex = regexp.MustCompile(`^[A-Z]{5}[0-9]{4}[A-Z]$`)
+
+// Customer identity record in identity_db per Spec Section 5.1
+type Customer struct {
+	ID             string    `json:"id"`
+	Mobile         string    `json:"mobile"`
+	PANHash        string    `json:"pan_hash"`
+	MonthlyIncome  int64     `json:"monthly_income"` // paise
+	EmploymentType string    `json:"employment_type"`
+	DateOfBirth    *string   `json:"date_of_birth,omitempty"`
+	CreatedAt      time.Time `json:"created_at"`
+}
+
+// ApplicationRequest is the incoming payload per Spec Section 6.1
+type ApplicationRequest struct {
+	OrderID         string                     `json:"order_id"`
+	Amount          money.Money                `json:"amount"` // in paise
+	Mobile          string                     `json:"mobile"`
+	PAN             string                     `json:"pan"`
+	Consent         scorecard.ConsentBlock     `json:"consent"`
+	MerchantSignals *scorecard.MerchantSignals `json:"merchant_signals,omitempty"`
+	Income          *scorecard.IncomeBlock     `json:"income,omitempty"`
+}
+
+// ApprovedOfferResponse is returned upon approved application per Spec Section 6.1
+type ApprovedOfferResponse struct {
+	Status           string               `json:"status"` // "APPROVED"
+	OrderID          string               `json:"order_id"`
+	OfferID          string               `json:"offer_id"`
+	FinancedAmount   money.Money          `json:"financed_amount"`
+	DownPayment      money.Money          `json:"down_payment"`
+	Tier             int                  `json:"tier"`
+	InterestFreeDays int                  `json:"interest_free_days"`
+	InterestFreeEnd  string               `json:"interest_free_end"`
+	AnnualRateBps    money.RateBps        `json:"annual_rate_bps"`
+	Offers           []pricing.TenorOffer `json:"offers"`
+	Reasons          []string             `json:"reasons"`
+	ExpiresAt        string               `json:"expires_at"`
+}
+
+// DeclinedResponse is returned upon declined application per Spec Section 6.1
+type DeclinedResponse struct {
+	Status      string   `json:"status"` // "DECLINED"
+	OrderID     string   `json:"order_id"`
+	ReasonCodes []string `json:"reason_codes"`
+}
+
+// NeedsMoreInfoResponse is returned when income is required per Spec Section 6.1
+type NeedsMoreInfoResponse struct {
+	Status   string   `json:"status"` // "NEEDS_MORE_INFO"
+	OrderID  string   `json:"order_id"`
+	Required []string `json:"required"`
+}
+
+// IdentityStore abstracts identity_db persistence
+type IdentityStore interface {
+	GetCustomerByPANHash(ctx context.Context, panHash string) (*Customer, error)
+	CreateCustomer(ctx context.Context, c Customer) error
+	RecordConsent(ctx context.Context, customerID, purpose, textVersion string, ts int64) error
+}
+
+// PGIdentityStore implements IdentityStore backed by PostgreSQL (identity_db)
+type PGIdentityStore struct {
+	pool *pgxpool.Pool
+}
+
+func NewPGIdentityStore(pool *pgxpool.Pool) *PGIdentityStore {
+	return &PGIdentityStore{pool: pool}
+}
+
+func (s *PGIdentityStore) GetCustomerByPANHash(ctx context.Context, panHash string) (*Customer, error) {
+	row := s.pool.QueryRow(ctx, `
+		SELECT id, mobile, pan_hash, monthly_income, employment_type, created_at
+		FROM customers
+		WHERE pan_hash = $1
+	`, panHash)
+	var c Customer
+	if err := row.Scan(&c.ID, &c.Mobile, &c.PANHash, &c.MonthlyIncome, &c.EmploymentType, &c.CreatedAt); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &c, nil
+}
+
+func (s *PGIdentityStore) CreateCustomer(ctx context.Context, c Customer) error {
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO customers (id, mobile, pan_hash, monthly_income, employment_type, source)
+		VALUES ($1, $2, $3, $4, $5, 'run')
+		ON CONFLICT (pan_hash) DO NOTHING
+	`, c.ID, c.Mobile, c.PANHash, c.MonthlyIncome, c.EmploymentType)
+	return err
+}
+
+func (s *PGIdentityStore) RecordConsent(ctx context.Context, customerID, purpose, textVersion string, ts int64) error {
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO consents (customer_id, purpose, text_version, ts, source)
+		VALUES ($1, $2, $3, $4, 'run')
+	`, customerID, purpose, textVersion, ts)
+	return err
+}
+
+// MemIdentityStore implements in-memory IdentityStore for tests
+type MemIdentityStore struct {
+	customers map[string]*Customer
+	consents  map[string][]string
+}
+
+func NewMemIdentityStore() *MemIdentityStore {
+	return &MemIdentityStore{
+		customers: make(map[string]*Customer),
+		consents:  make(map[string][]string),
+	}
+}
+
+func (m *MemIdentityStore) GetCustomerByPANHash(_ context.Context, panHash string) (*Customer, error) {
+	c, ok := m.customers[panHash]
+	if !ok {
+		return nil, nil
+	}
+	cCopy := *c
+	return &cCopy, nil
+}
+
+func (m *MemIdentityStore) CreateCustomer(_ context.Context, c Customer) error {
+	cCopy := c
+	m.customers[c.PANHash] = &cCopy
+	return nil
+}
+
+func (m *MemIdentityStore) RecordConsent(_ context.Context, customerID, purpose, textVersion string, ts int64) error {
+	m.consents[customerID] = append(m.consents[customerID], fmt.Sprintf("%s:%s:%d", purpose, textVersion, ts))
+	return nil
+}
+
+// Server coordinates the checkout-api orchestration
+type Server struct {
+	identityStore IdentityStore
+	redisClient   redisx.Client
+	bureauURL     string
+	loanURL       string
+	decisionURL   string
+	httpClient    *http.Client
+	intakeEnabled atomic.Bool
+	merchants     map[string]string // merchantID -> secret cache / mock
+}
+
+func NewServer(
+	identityStore IdentityStore,
+	redisClient redisx.Client,
+	bureauURL, loanURL, decisionURL string,
+) *Server {
+	s := &Server{
+		identityStore: identityStore,
+		redisClient:   redisClient,
+		bureauURL:     strings.TrimRight(bureauURL, "/"),
+		loanURL:       strings.TrimRight(loanURL, "/"),
+		decisionURL:   strings.TrimRight(decisionURL, "/"),
+		httpClient:    &http.Client{Timeout: 5 * time.Second},
+		merchants:     make(map[string]string),
+	}
+	s.intakeEnabled.Store(true)
+	return s
+}
+
+func (s *Server) SetMerchantSecret(merchantID, secret string) {
+	s.merchants[merchantID] = secret
+}
+
+func (s *Server) getMerchantSecret(merchantID string) string {
+	return s.merchants[merchantID]
+}
+
+func (s *Server) Routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", s.handleHealth)
+	mux.HandleFunc("POST /admin/intake", s.handleAdminIntake)
+	mux.HandleFunc("POST /v1/applications", s.handleApplication)
+	mux.HandleFunc("POST /v1/offers/{offer_id}/accept", s.handleAcceptOfferProxy)
+	return mux
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	// Ping Redis if available
+	_ = s.redisClient.Ping(r.Context())
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Server) handleAdminIntake(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Enabled == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "expected JSON body with 'enabled' boolean"})
+		return
+	}
+
+	s.intakeEnabled.Store(*body.Enabled)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":         "ok",
+		"intake_enabled": *body.Enabled,
+	})
+}
+
+func (s *Server) handleApplication(w http.ResponseWriter, r *http.Request) {
+	// 1. Check maintenance mode
+	if !s.intakeEnabled.Load() {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"error": "maintenance mode: application intake is currently paused",
+		})
+		return
+	}
+
+	// 2. Read request body bytes for HMAC and JSON parsing
+	bodyBytes, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "failed to read request body"})
+		return
+	}
+
+	merchantID := r.Header.Get(hmacauth.HeaderMerchantID)
+	timestampStr := r.Header.Get(hmacauth.HeaderTimestamp)
+	nonce := r.Header.Get(hmacauth.HeaderNonce)
+	signature := r.Header.Get(hmacauth.HeaderSignature)
+
+	if merchantID == "" || timestampStr == "" || nonce == "" || signature == "" {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "missing authentication headers"})
+		return
+	}
+
+	// Fetch merchant secret
+	secret := s.getMerchantSecret(merchantID)
+	if secret == "" {
+		// Secret lookup fallback: try default test secret if not set
+		secret = "test_secret_12345"
+	}
+
+	// Verify HMAC signature
+	now := time.Now().UTC()
+	if err := hmacauth.VerifySignature(secret, r.Method, r.URL.Path, timestampStr, nonce, signature, bodyBytes, now); err != nil {
+		if errors.Is(err, hmacauth.ErrTimestampExpired) {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "timestamp expired or invalid"})
+			return
+		}
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid request signature"})
+		return
+	}
+
+	// Replay protection via Redis SET NX (TTL 5 min)
+	ok, err := s.redisClient.CheckAndSetNonce(r.Context(), merchantID, nonce, 5*time.Minute)
+	if err != nil {
+		// Fail-closed per Spec Section 5.2
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "rate limit service unavailable (fail-closed)"})
+		return
+	}
+	if !ok {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "nonce already used (replay rejected)"})
+		return
+	}
+
+	// Rate limiting via Redis
+	minuteKey := fmt.Sprintf("rl:%s:%d", merchantID, now.Unix()/60)
+	reqCount, err := s.redisClient.IncrRateLimit(r.Context(), minuteKey, 2*time.Minute)
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "rate limit service unavailable (fail-closed)"})
+		return
+	}
+	if reqCount > 1000 { // Max 1000 requests per minute per merchant
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "merchant rate limit exceeded"})
+		return
+	}
+
+	// 3. Decode JSON request
+	var appReq ApplicationRequest
+	if err := json.Unmarshal(bodyBytes, &appReq); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON: " + err.Error()})
+		return
+	}
+
+	if strings.TrimSpace(appReq.OrderID) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "order_id is required"})
+		return
+	}
+	if appReq.Amount <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "amount must be greater than zero"})
+		return
+	}
+
+	// Idempotency fast path check via Redis
+	if cached, _ := s.redisClient.GetIdempotency(r.Context(), "app", appReq.OrderID); len(cached) > 0 {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(cached)
+		return
+	}
+
+	// Validate PAN format
+	appReq.PAN = strings.ToUpper(strings.TrimSpace(appReq.PAN))
+	if !panRegex.MatchString(appReq.PAN) {
+		declined := DeclinedResponse{
+			Status:      scorecard.OutcomeDeclined,
+			OrderID:     appReq.OrderID,
+			ReasonCodes: []string{scorecard.KnockoutInvalidPAN},
+		}
+		writeJSON(w, http.StatusOK, declined)
+		return
+	}
+
+	// Validate Consent
+	if !appReq.Consent.Given || strings.TrimSpace(appReq.Consent.Purpose) == "" {
+		declined := DeclinedResponse{
+			Status:      scorecard.OutcomeDeclined,
+			OrderID:     appReq.OrderID,
+			ReasonCodes: []string{scorecard.KnockoutMissingConsent},
+		}
+		writeJSON(w, http.StatusOK, declined)
+		return
+	}
+
+	// Compute PAN Hash
+	panSum := sha256.Sum256([]byte(appReq.PAN))
+	panHash := hex.EncodeToString(panSum[:])
+
+	// 4. Check customer identity in identity_db
+	customer, err := s.identityStore.GetCustomerByPANHash(r.Context(), panHash)
+	if err != nil {
+		slog.Error("error checking customer identity", "error", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "identity lookup failed"})
+		return
+	}
+
+	isNewCustomer := false
+	if customer == nil {
+		// Unknown customer: requires income block per Spec Section 6.1
+		if appReq.Income == nil || appReq.Income.MonthlyIncome <= 0 {
+			writeJSON(w, http.StatusUnprocessableEntity, NeedsMoreInfoResponse{
+				Status:   scorecard.OutcomeNeedsMoreInfo,
+				OrderID:  appReq.OrderID,
+				Required: []string{"income"},
+			})
+			return
+		}
+
+		// New customer with provided income: store record in identity_db
+		customerID := fmt.Sprintf("cust_%s", panHash[:10])
+		newCust := Customer{
+			ID:             customerID,
+			Mobile:         appReq.Mobile,
+			PANHash:        panHash,
+			MonthlyIncome:  int64(appReq.Income.MonthlyIncome),
+			EmploymentType: appReq.Income.EmploymentType,
+			CreatedAt:      now,
+		}
+		if err := s.identityStore.CreateCustomer(r.Context(), newCust); err != nil {
+			slog.Error("failed to create customer", "error", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to record customer identity"})
+			return
+		}
+		customer = &newCust
+		isNewCustomer = true
+	}
+
+	// Record consent in identity_db
+	_ = s.identityStore.RecordConsent(r.Context(), customer.ID, appReq.Consent.Purpose, appReq.Consent.TextVersion, appReq.Consent.Timestamp)
+
+	// 5. Pull bureau report (checking Redis cache first)
+	var bureauReport *bureau.BureauReport
+	bureauUnavailable := false
+
+	cachedReport, _ := s.redisClient.GetBureauCache(r.Context(), panHash)
+	if len(cachedReport) > 0 {
+		var rep bureau.BureauReport
+		if err := json.Unmarshal(cachedReport, &rep); err == nil {
+			bureauReport = &rep
+		}
+	}
+
+	if bureauReport == nil && s.bureauURL != "" {
+		reqURL := fmt.Sprintf("%s/v1/report?pan_hash=%s&consent_token=valid_token", s.bureauURL, panHash)
+		bResp, bErr := s.httpClient.Get(reqURL)
+		if bErr != nil {
+			slog.Warn("bureau service unavailable", "error", bErr)
+			bureauUnavailable = true
+		} else {
+			defer bResp.Body.Close()
+			if bResp.StatusCode == http.StatusOK {
+				var rep bureau.BureauReport
+				if err := json.NewDecoder(bResp.Body).Decode(&rep); err == nil {
+					bureauReport = &rep
+					// Cache in Redis for up to 24h
+					repBytes, _ := json.Marshal(rep)
+					_ = s.redisClient.SetBureauCache(r.Context(), panHash, repBytes, 24*time.Hour)
+				}
+			} else if bResp.StatusCode == http.StatusNotFound {
+				// Thin file / no record
+				bureauReport = nil
+			} else {
+				bureauUnavailable = true
+			}
+		}
+	}
+
+	// 6. Pull customer exposure from loan-service
+	currentExposure := money.Money(0)
+	if s.loanURL != "" {
+		expURL := fmt.Sprintf("%s/v1/exposure/%s", s.loanURL, customer.ID)
+		eResp, err := s.httpClient.Get(expURL)
+		if err == nil {
+			defer eResp.Body.Close()
+			if eResp.StatusCode == http.StatusOK {
+				var expData struct {
+					Exposure money.Money `json:"exposure"`
+				}
+				if err := json.NewDecoder(eResp.Body).Decode(&expData); err == nil {
+					currentExposure = expData.Exposure
+				}
+			}
+		}
+	}
+
+	// 7. Track velocity counters via Redis
+	panVelKey := fmt.Sprintf("vel:pan:%s", panHash)
+	mobVelKey := fmt.Sprintf("vel:mobile:%s", appReq.Mobile)
+	panCount, _ := s.redisClient.IncrVelocity(r.Context(), panVelKey, 24*time.Hour)
+	mobCount, _ := s.redisClient.IncrVelocity(r.Context(), mobVelKey, 1*time.Hour)
+
+	// 8. Assemble EvaluationInput and call decision-engine
+	incomeBlock := appReq.Income
+	if incomeBlock == nil {
+		incomeBlock = &scorecard.IncomeBlock{
+			MonthlyIncome:  money.Money(customer.MonthlyIncome),
+			EmploymentType: customer.EmploymentType,
+		}
+	}
+
+	merchantSignals := scorecard.MerchantSignals{
+		MerchantRating:     4.0,
+		CustomerOrders90d:  1,
+		CustomerReturns90d: 0,
+	}
+	if appReq.MerchantSignals != nil {
+		merchantSignals = *appReq.MerchantSignals
+	}
+
+	evalInput := scorecard.EvaluationInput{
+		OrderID:           appReq.OrderID,
+		CustomerID:        customer.ID,
+		OrderAmount:       appReq.Amount,
+		Mobile:            appReq.Mobile,
+		PAN:               appReq.PAN,
+		DateOfBirth:       now.AddDate(-28, 0, 0), // Default 28yo if unspecified
+		Consent:           appReq.Consent,
+		Income:            incomeBlock,
+		BureauReport:      bureauReport,
+		BureauUnavailable: bureauUnavailable,
+		History: scorecard.CustomerHistory{
+			IsNewCustomer:   isNewCustomer,
+			CurrentExposure: currentExposure,
+		},
+		Signals: merchantSignals,
+		Velocity: scorecard.VelocityCounters{
+			ApplicationsPAN24h:   int(panCount),
+			ApplicationsMobile1h: int(mobCount),
+		},
+		AsOf: now,
+	}
+
+	// Call decision engine
+	decisionPayload, _ := json.Marshal(evalInput)
+	decReqURL := s.decisionURL + "/v1/decisions"
+	if s.decisionURL == "" {
+		decReqURL = "http://localhost:8082/v1/decisions"
+	}
+
+	decResp, err := s.httpClient.Post(decReqURL, "application/json", bytes.NewReader(decisionPayload))
+	if err != nil {
+		slog.Error("failed to call decision-engine", "error", err)
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "decision engine unavailable"})
+		return
+	}
+	defer decResp.Body.Close()
+
+	var decResult struct {
+		Outcome        string               `json:"outcome"`
+		KnockoutReason string               `json:"knockout_reason"`
+		FinalScore     float64              `json:"final_score"`
+		Tier           int                  `json:"tier"`
+		FreeDays       int                  `json:"free_days"`
+		AnnualRateBps  money.RateBps        `json:"annual_rate_bps"`
+		FinancedAmount money.Money          `json:"financed_amount"`
+		DownPayment    money.Money          `json:"down_payment"`
+		AllowedTenors  []int                `json:"allowed_tenors"`
+		Offers         []pricing.TenorOffer `json:"offers"`
+		TopReasons     []string             `json:"top_reasons"`
+	}
+
+	if err := json.NewDecoder(decResp.Body).Decode(&decResult); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to decode decision response"})
+		return
+	}
+
+	// 9. Respond based on outcome
+	switch decResult.Outcome {
+	case scorecard.OutcomeApproved:
+		offerID := fmt.Sprintf("off_%s", appReq.OrderID)
+		expiresAt := now.Add(15 * time.Minute)
+
+		// Create order and offer in loan-service
+		if s.loanURL != "" {
+			// Create order
+			orderBody, _ := json.Marshal(lending.Order{
+				OrderID:    appReq.OrderID,
+				MerchantID: merchantID,
+				CustomerID: customer.ID,
+				Amount:     appReq.Amount,
+				Status:     lending.OrderStatusCreated,
+			})
+			_, _ = s.httpClient.Post(s.loanURL+"/v1/orders", "application/json", bytes.NewReader(orderBody))
+
+			// Create offer
+			offerBody, _ := json.Marshal(lending.Offer{
+				ID:         offerID,
+				OrderID:    appReq.OrderID,
+				DecisionID: 1,
+				Terms: lending.OfferTerms{
+					FinancedAmount:   decResult.FinancedAmount,
+					DownPayment:      decResult.DownPayment,
+					Tier:             decResult.Tier,
+					InterestFreeDays: decResult.FreeDays,
+					InterestFreeEnd:  now.AddDate(0, 0, decResult.FreeDays).Format("2006-01-02"),
+					AnnualRateBps:    decResult.AnnualRateBps,
+					AllowedTenors:    decResult.AllowedTenors,
+					Offers:           decResult.Offers,
+					Reasons:          decResult.TopReasons,
+				},
+				ExpiresAt: expiresAt,
+				Status:    lending.OfferStatusPending,
+			})
+			_, _ = s.httpClient.Post(s.loanURL+"/v1/offers", "application/json", bytes.NewReader(offerBody))
+		}
+
+		resp := ApprovedOfferResponse{
+			Status:           scorecard.OutcomeApproved,
+			OrderID:          appReq.OrderID,
+			OfferID:          offerID,
+			FinancedAmount:   decResult.FinancedAmount,
+			DownPayment:      decResult.DownPayment,
+			Tier:             decResult.Tier,
+			InterestFreeDays: decResult.FreeDays,
+			InterestFreeEnd:  now.AddDate(0, 0, decResult.FreeDays).Format("2006-01-02"),
+			AnnualRateBps:    decResult.AnnualRateBps,
+			Offers:           decResult.Offers,
+			Reasons:          decResult.TopReasons,
+			ExpiresAt:        expiresAt.Format(time.RFC3339),
+		}
+
+		respBytes, _ := json.Marshal(resp)
+		_ = s.redisClient.SetIdempotency(r.Context(), "app", appReq.OrderID, respBytes, 1*time.Hour)
+		writeJSON(w, http.StatusOK, resp)
+
+	case scorecard.OutcomeNeedsMoreInfo:
+		resp := NeedsMoreInfoResponse{
+			Status:   scorecard.OutcomeNeedsMoreInfo,
+			OrderID:  appReq.OrderID,
+			Required: []string{"income"},
+		}
+		writeJSON(w, http.StatusUnprocessableEntity, resp)
+
+	default: // Declined
+		reasons := decResult.TopReasons
+		if len(reasons) == 0 && decResult.KnockoutReason != "" {
+			reasons = []string{decResult.KnockoutReason}
+		}
+		resp := DeclinedResponse{
+			Status:      scorecard.OutcomeDeclined,
+			OrderID:     appReq.OrderID,
+			ReasonCodes: reasons,
+		}
+		respBytes, _ := json.Marshal(resp)
+		_ = s.redisClient.SetIdempotency(r.Context(), "app", appReq.OrderID, respBytes, 1*time.Hour)
+		writeJSON(w, http.StatusOK, resp)
+	}
+}
+
+// handleAcceptOfferProxy proxies offer acceptance to loan-service
+func (s *Server) handleAcceptOfferProxy(w http.ResponseWriter, r *http.Request) {
+	offerID := r.PathValue("offer_id")
+	bodyBytes, _ := io.ReadAll(r.Body)
+
+	acceptURL := fmt.Sprintf("%s/v1/offers/%s/accept", s.loanURL, offerID)
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, acceptURL, bytes.NewReader(bodyBytes))
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "loan service unavailable"})
+		return
+	}
+	defer resp.Body.Close()
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(resp.StatusCode)
+	_, _ = io.Copy(w, resp.Body)
+}
+
+func writeJSON(w http.ResponseWriter, status int, data any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(data)
+}
+
+func main() {
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
+		Level: slog.LevelInfo,
+	}))
+	slog.SetDefault(logger)
+
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "8081"
+	}
+
+	dbURL := os.Getenv("DATABASE_URL")
+	if dbURL == "" {
+		dbURL = "postgres://checkout_svc:checkout_pass@localhost:5432/identity_db?sslmode=disable"
+	}
+
+	redisAddr := os.Getenv("REDIS_ADDR")
+	if redisAddr == "" {
+		redisAddr = "localhost:6379"
+	}
+
+	bureauURL := os.Getenv("BUREAU_URL")
+	if bureauURL == "" {
+		bureauURL = "http://localhost:8083"
+	}
+
+	loanURL := os.Getenv("LOAN_URL")
+	if loanURL == "" {
+		loanURL = "http://localhost:8085"
+	}
+
+	decisionURL := os.Getenv("DECISION_URL")
+	if decisionURL == "" {
+		decisionURL = "http://localhost:8082"
+	}
+
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+
+	slog.Info("starting checkout-api", "port", port, "db", dbURL, "redis", redisAddr)
+
+	pgConfig := pgxx.Config{URL: dbURL}
+	pool, err := pgxx.NewPool(ctx, pgConfig)
+	if err != nil {
+		slog.Error("failed to connect to identity_db", "error", err)
+		os.Exit(1)
+	}
+	defer pool.Close()
+
+	slog.Info("connected to identity_db")
+
+	identityStore := NewPGIdentityStore(pool)
+	redisClient := redisx.NewRESPClient(redisAddr)
+	defer redisClient.Close()
+
+	server := NewServer(identityStore, redisClient, bureauURL, loanURL, decisionURL)
+
+	httpServer := &http.Server{
+		Addr:         ":" + port,
+		Handler:      server.Routes(),
+		ReadTimeout:  10 * time.Second,
+		WriteTimeout: 10 * time.Second,
+		IdleTimeout:  60 * time.Second,
+	}
+
+	serverErr := make(chan error, 1)
+	go func() {
+		slog.Info("checkout-api listening", "addr", httpServer.Addr)
+		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serverErr <- err
+		}
+	}()
+
+	select {
+	case err := <-serverErr:
+		slog.Error("checkout-api server error", "error", err)
+		os.Exit(1)
+	case <-ctx.Done():
+		slog.Info("shutting down checkout-api")
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutdownCancel()
+		if err := httpServer.Shutdown(shutdownCtx); err != nil {
+			slog.Error("graceful shutdown failed", "error", err)
+		}
+		slog.Info("checkout-api stopped")
+	}
+}

@@ -124,3 +124,4 @@ CREATE INDEX IF NOT EXISTS idx_outbox_published_at ON outbox(published_at);
 -- Privileges for lending_svc runtime role
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO lending_svc;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO lending_svc;
+

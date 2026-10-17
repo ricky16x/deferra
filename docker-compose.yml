@@ -159,6 +159,36 @@ services:
       ledger-service:
         condition: service_started
 
+  # ============================================================
+  # checkout-api (owns identity_db)
+  # ============================================================
+  checkout-api:
+    build:
+      context: .
+      args:
+        SERVICE: checkout-api
+    container_name: deferra-checkout-api
+    environment:
+      PORT: 8081
+      DATABASE_URL: postgres://checkout_svc:checkout_pass@postgres:5432/identity_db?sslmode=disable
+      REDIS_ADDR: redis:6379
+      BUREAU_URL: http://bureau-service:8083
+      LOAN_URL: http://loan-service:8085
+      DECISION_URL: http://decision-engine:8082
+    ports:
+      - "8081:8081"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      bureau-service:
+        condition: service_started
+      loan-service:
+        condition: service_started
+      decision-engine:
+        condition: service_started
+
 volumes:
   pg_data:
     name: deferra_pg_data
