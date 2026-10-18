@@ -554,11 +554,58 @@ body {
   border-radius: 8px;
   padding: 24px;
   width: 90%;
-  max-width: 480px;
+  max-width: 520px;
   box-shadow: 0 10px 30px rgba(0,0,0,0.8);
+  max-height: 90vh;
+  overflow-y: auto;
+}
+
+.modal-content.modal-lg {
+  max-width: 920px;
+  width: 95%;
 }
 
 .card-sm {
   padding: 10px;
 }
+
+.font-mono {
+  font-family: var(--font-mono);
+}
+
+.badge-blue {
+  background-color: rgba(56, 139, 253, 0.2);
+  color: var(--accent-blue);
+}
+
+.badge-purple {
+  background-color: rgba(163, 113, 247, 0.2);
+  color: var(--accent-purple);
+}
+
+.badge-yellow, .badge-warning {
+  background-color: rgba(210, 153, 34, 0.2);
+  color: var(--accent-orange);
+}
+
+.badge-gray {
+  background-color: rgba(139, 148, 158, 0.2);
+  color: var(--text-muted);
+}
+
+.table-responsive {
+  overflow-x: auto;
+  width: 100%;
+}
+
+.tab-bar {
+  display: flex;
+  gap: 4px;
+  padding: 8px 16px;
+  background-color: var(--bg-primary);
+  border-bottom: 1px solid var(--border-color);
+  overflow-x: auto;
+  white-space: nowrap;
+}
+
 

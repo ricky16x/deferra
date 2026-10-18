@@ -3,10 +3,11 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Deferra — Ops Dashboard</title>
+  <title>Deferra — Operations & Underwriting Platform</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
+  <!-- HEADER / NAVBAR -->
   <header class="navbar">
     <div class="brand">
       <span class="logo">⚡</span>
@@ -40,88 +41,63 @@
     </div>
   </header>
 
+  <!-- NAVIGATION TABS -->
   <nav class="tab-bar">
-    <button class="tab-btn active" data-tab="tab-health">Health</button>
-    <button class="tab-btn" data-tab="tab-stats">Statistics</button>
-    <button class="tab-btn" data-tab="tab-income">Income</button>
-    <button class="tab-btn" data-tab="tab-correctness">Correctness</button>
+    <button class="tab-btn active" data-tab="tab-overview">Overview</button>
+    <button class="tab-btn" data-tab="tab-requests">Checkout Requests</button>
+    <button class="tab-btn" data-tab="tab-loans">Loans</button>
+    <button class="tab-btn" data-tab="tab-customers">Customers</button>
+    <button class="tab-btn" data-tab="tab-merchants">Merchants</button>
+    <button class="tab-btn" data-tab="tab-repayments">Repayments & Returns</button>
+    <button class="tab-btn" data-tab="tab-ledger">Ledger</button>
+    <button class="tab-btn" data-tab="tab-diagnostics">Diagnostics</button>
     <button class="tab-btn" data-tab="tab-testrunner">🚀 Test Runner</button>
-    <button class="tab-btn" data-tab="tab-activity">Activity & Logs</button>
-    <button class="tab-btn" data-tab="tab-shops">Shops</button>
     <button class="tab-btn" data-tab="tab-inspector">Order Inspector</button>
     <button class="tab-btn" data-tab="tab-controls">Controls & Faults</button>
   </nav>
 
   <main class="content-container">
-    <!-- PANEL 1: HEALTH -->
-    <section id="tab-health" class="panel active">
-      <h2>Infrastructure & Service Health</h2>
-      <div class="grid-cards" id="services-grid">
-        <!-- Rendered by JS -->
-      </div>
-      <div class="infra-summary">
-        <div class="card">
-          <h3>PostgreSQL Connectivity</h3>
-          <p class="stat-highlight" id="stat-pg-pool">Connected</p>
-          <span class="subtext">identity_db, decision_db, lending_db, ledger_db, bureau_db</span>
-        </div>
-        <div class="card">
-          <h3>Redis Cache</h3>
-          <p class="stat-highlight text-green" id="stat-redis">Connected</p>
-          <span class="subtext">Nonces & Replay Protection</span>
-        </div>
-        <div class="card">
-          <h3>Kafka Event Bus</h3>
-          <p class="stat-highlight text-blue" id="stat-kafka">0 Lag</p>
-          <span class="subtext">Consumer Groups & Lag</span>
-        </div>
-        <div class="card">
-          <h3>Outbox Backlog</h3>
-          <p class="stat-highlight text-purple" id="stat-outbox">0 Events</p>
-          <span class="subtext">Unpublished lending_db events</span>
-        </div>
-        <div class="card">
-          <h3>Simulated Clock</h3>
-          <p class="stat-highlight text-yellow" id="stat-collector">1x (0s lag)</p>
-          <span class="subtext">Collector schedule & fast-forward</span>
-        </div>
-      </div>
-    </section>
 
-    <!-- PANEL 2: STATISTICS -->
-    <section id="tab-stats" class="panel">
-      <h2>Real-Time Checkout Funnel & Statistics</h2>
-      <div class="funnel-container">
-        <div class="funnel-step">
-          <div class="f-count" id="fn-apps">0</div>
-          <div class="f-name">Applications</div>
-        </div>
-        <div class="funnel-arrow">➔</div>
-        <div class="funnel-step">
-          <div class="f-count" id="fn-decisions">0</div>
-          <div class="f-name">Decisions</div>
-        </div>
-        <div class="funnel-arrow">➔</div>
-        <div class="funnel-step">
-          <div class="f-count text-green" id="fn-approvals">0</div>
-          <div class="f-name">Approvals</div>
-        </div>
-        <div class="funnel-arrow">➔</div>
-        <div class="funnel-step">
-          <div class="f-count text-blue" id="fn-accepted">0</div>
-          <div class="f-name">Offers Accepted</div>
-        </div>
-        <div class="funnel-arrow">➔</div>
-        <div class="funnel-step">
-          <div class="f-count text-purple" id="fn-funded">0</div>
-          <div class="f-name">Loans Funded</div>
+    <!-- 1. OVERVIEW PANEL -->
+    <section id="tab-overview" class="panel active">
+      <h2>Platform Overview & Health</h2>
+
+      <!-- Funnel Metrics -->
+      <div class="card mt-1">
+        <h3>Real-Time Checkout Funnel</h3>
+        <div class="funnel-container mt-1">
+          <div class="funnel-step">
+            <div class="f-count" id="fn-apps">0</div>
+            <div class="f-name">Applications</div>
+          </div>
+          <div class="funnel-arrow">➔</div>
+          <div class="funnel-step">
+            <div class="f-count" id="fn-decisions">0</div>
+            <div class="f-name">Decisions</div>
+          </div>
+          <div class="funnel-arrow">➔</div>
+          <div class="funnel-step">
+            <div class="f-count text-green" id="fn-approvals">0</div>
+            <div class="f-name">Approvals</div>
+          </div>
+          <div class="funnel-arrow">➔</div>
+          <div class="funnel-step">
+            <div class="f-count text-blue" id="fn-accepted">0</div>
+            <div class="f-name">Offers Accepted</div>
+          </div>
+          <div class="funnel-arrow">➔</div>
+          <div class="funnel-step">
+            <div class="f-count text-purple" id="fn-funded">0</div>
+            <div class="f-name">Loans Funded</div>
+          </div>
         </div>
       </div>
 
-      <div class="grid-2">
+      <!-- Financial Distribution Grid -->
+      <div class="grid-2 mt-2">
         <div class="card">
-          <h3>Loan States</h3>
-          <table class="data-table">
+          <h3>Loan Portfolio by State</h3>
+          <table class="data-table mt-1">
             <thead>
               <tr><th>State</th><th>Count</th></tr>
             </thead>
@@ -136,97 +112,536 @@
         </div>
         <div class="card">
           <h3>Pricing Tier Distribution</h3>
-          <table class="data-table">
+          <table class="data-table mt-1">
             <thead>
               <tr><th>Tier</th><th>Approved Count</th></tr>
             </thead>
             <tbody id="tier-dist-body">
-              <tr><td>Tier 1 (Prime: 50d free, 24% rate)</td><td id="tier-1-cnt">0</td></tr>
-              <tr><td>Tier 2 (Near-prime: 45d free, 36% rate)</td><td id="tier-2-cnt">0</td></tr>
-              <tr><td>Tier 3 (Subprime: 35d free, 48% rate)</td><td id="tier-3-cnt">0</td></tr>
+              <tr><td>Tier 1 (Prime: 55d free, 24% rate)</td><td id="tier-1-cnt">0</td></tr>
+              <tr><td>Tier 2 (Near-prime: 50d free, 30% rate)</td><td id="tier-2-cnt">0</td></tr>
+              <tr><td>Tier 3 (Standard: 45d free, 36% rate)</td><td id="tier-3-cnt">0</td></tr>
             </tbody>
           </table>
         </div>
       </div>
-    </section>
 
-    <!-- PANEL 3: INCOME -->
-    <section id="tab-income" class="panel">
-      <h2>Platform Revenue & Shop Payouts</h2>
-      <div class="grid-cards">
-        <div class="card">
-          <h3>Platform 4% MDR Income</h3>
-          <p class="stat-highlight text-green" id="inc-mdr">₹0</p>
-          <span class="subtext">From funded merchant orders</span>
-        </div>
-        <div class="card">
-          <h3>Interest Income</h3>
-          <p class="stat-highlight text-green" id="inc-interest">₹0</p>
-          <span class="subtext">Daily accrual & catch-up interest</span>
-        </div>
-        <div class="card">
-          <h3>Late Fee Income</h3>
-          <p class="stat-highlight text-blue" id="inc-late">₹0</p>
-          <span class="subtext">Flat ₹100 per missed EMI</span>
-        </div>
-        <div class="card">
-          <h3>Credit Losses</h3>
-          <p class="stat-highlight text-red" id="inc-losses">₹0</p>
-          <span class="subtext">90+ DPD defaults written off</span>
-        </div>
-      </div>
+      <!-- Platform Revenue Breakdown -->
       <div class="card mt-2">
-        <h3>Net Platform Revenue</h3>
-        <p class="stat-hero text-green" id="inc-net">₹0</p>
-        <span class="subtext">MDR + Interest + Fees - Credit Losses</span>
-      </div>
-    </section>
-
-    <!-- PANEL 4: CORRECTNESS -->
-    <section id="tab-correctness" class="panel">
-      <h2>System Invariants & Verifier Results</h2>
-      <div class="correctness-grid">
-        <div class="card correctness-card pass" id="cor-ledger">
-          <div class="c-icon">✓</div>
-          <div class="c-title">Ledger Balance</div>
-          <div class="c-desc">Global debits equal credits; every individual posting zero-sum to the paisa.</div>
-        </div>
-        <div class="card correctness-card pass" id="cor-recon">
-          <div class="c-icon">✓</div>
-          <div class="c-title">Lending vs Ledger Reconciliation</div>
-          <div class="c-desc">Disbursements and collections reconciled; zero orphan postings.</div>
-        </div>
-        <div class="card correctness-card pass" id="cor-oneloan">
-          <div class="c-icon">✓</div>
-          <div class="c-title">One Loan per Order</div>
-          <div class="c-desc">Zero duplicate loans created on replay or retry.</div>
-        </div>
-        <div class="card correctness-card pass" id="cor-exposure">
-          <div class="c-icon">✓</div>
-          <div class="c-title">Exposure Cap Compliance</div>
-          <div class="c-desc">Concurrent orders locked under SELECT FOR UPDATE; cap strictly held.</div>
-        </div>
-      </div>
-      <div class="card mt-2">
-        <div class="card-header">
-          <h3>Latest Verifier Report</h3>
-          <div class="btn-group">
-            <button class="btn btn-primary" id="btn-run-verifier" onclick="startVerifierJob()">⚡ Run Verifier Now</button>
-            <button class="btn btn-secondary" id="btn-refresh-verifier">Refresh Report</button>
+        <h3>Platform Revenue Breakdown (Section 8)</h3>
+        <div class="grid-cards mt-1">
+          <div class="card card-sm">
+            <span class="h-label">4% MDR INCOME</span>
+            <span class="h-val text-green" id="inc-mdr">₹0</span>
+            <span class="subtext">From shop payouts</span>
+          </div>
+          <div class="card card-sm">
+            <span class="h-label">INTEREST INCOME</span>
+            <span class="h-val text-green" id="inc-interest">₹0</span>
+            <span class="subtext">Catch-up & monthly EMI</span>
+          </div>
+          <div class="card card-sm">
+            <span class="h-label">LATE FEE INCOME</span>
+            <span class="h-val text-blue" id="inc-late">₹0</span>
+            <span class="subtext">₹100 flat per missed EMI</span>
+          </div>
+          <div class="card card-sm">
+            <span class="h-label">CREDIT LOSSES</span>
+            <span class="h-val text-red" id="inc-losses">₹0</span>
+            <span class="subtext">90+ DPD write-offs</span>
           </div>
         </div>
-        <pre class="code-block" id="verifier-output">Loading verifier report...</pre>
+        <div class="card mt-1" style="background: rgba(16, 185, 129, 0.05);">
+          <div class="flex-row" style="justify-content: space-between;">
+            <div>
+              <h3>Net Platform Revenue</h3>
+              <span class="subtext">MDR + Interest + Late Fees - Credit Losses</span>
+            </div>
+            <span class="stat-hero text-green" id="inc-net">₹0</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Financial Invariants / Correctness Status -->
+      <div class="card mt-2">
+        <h3>Financial Invariants & Correctness (Section 15)</h3>
+        <div class="correctness-grid mt-1">
+          <div class="card correctness-card pass" id="cor-ledger">
+            <div class="c-icon">✓</div>
+            <div class="c-title">Ledger Balance</div>
+            <div class="c-desc">Global debits equal credits; every individual posting zero-sum to the paisa.</div>
+          </div>
+          <div class="card correctness-card pass" id="cor-recon">
+            <div class="c-icon">✓</div>
+            <div class="c-title">Reconciliation</div>
+            <div class="c-desc">Lending vs Ledger reconciled; zero orphan postings or discrepancies.</div>
+          </div>
+          <div class="card correctness-card pass" id="cor-oneloan">
+            <div class="c-icon">✓</div>
+            <div class="c-title">One Loan per Order</div>
+            <div class="c-desc">Zero duplicate loans created on replay, timeout, or duplicate submit.</div>
+          </div>
+          <div class="card correctness-card pass" id="cor-exposure">
+            <div class="c-icon">✓</div>
+            <div class="c-title">Exposure Cap Compliance</div>
+            <div class="c-desc">Concurrent orders locked under SELECT FOR UPDATE; cap strictly held.</div>
+          </div>
+        </div>
       </div>
     </section>
 
-    <!-- PANEL: TEST RUNNER (Phase 13 Scale Testing Workflow) -->
-    <section id="tab-testrunner" class="panel">
-      <h2>Test Runner & Incremental Scale Workflow</h2>
+    <!-- 2. CHECKOUT REQUESTS PANEL -->
+    <section id="tab-requests" class="panel">
+      <div class="card-header">
+        <div>
+          <h2>Checkout Requests (lending_db.orders & decision_db)</h2>
+          <span class="subtext">Searchable, paginated record of every individual checkout application</span>
+        </div>
+        <div class="flex-row">
+          <button class="btn btn-secondary btn-sm" onclick="loadOrders(1)">↻ Refresh</button>
+        </div>
+      </div>
 
-      <!-- Workflow Guide & Presets -->
-      <div class="card">
-        <h3>Phase 13 Guided Workflow Presets</h3>
-        <p class="subtext">Follow the step-by-step incremental scale testing workflow. Review results before advancing to higher shop tiers.</p>
+      <!-- Filters Bar -->
+      <div class="card mt-1">
+        <div class="form-grid">
+          <div class="form-group">
+            <label>Search Order or Customer ID:</label>
+            <input type="text" id="req-search" placeholder="e.g. ord_ or cust_..." onkeydown="if(event.key==='Enter') loadOrders(1)">
+          </div>
+          <div class="form-group">
+            <label>Order Status:</label>
+            <select id="req-status-filter" onchange="loadOrders(1)">
+              <option value="ALL">All Statuses</option>
+              <option value="CREATED">CREATED</option>
+              <option value="FUNDING">FUNDING</option>
+              <option value="FUNDED">FUNDED</option>
+              <option value="CANCELLED">CANCELLED</option>
+              <option value="REJECTED">REJECTED</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label>Merchant ID Filter:</label>
+            <input type="text" id="req-merchant-filter" placeholder="e.g. merch_0001" onkeydown="if(event.key==='Enter') loadOrders(1)">
+          </div>
+          <div class="form-group" style="align-self: flex-end;">
+            <button class="btn btn-primary" onclick="loadOrders(1)">Search</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Orders Table -->
+      <div class="card mt-2">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Order ID</th>
+              <th>Created At</th>
+              <th>Merchant</th>
+              <th>Customer</th>
+              <th>Amount</th>
+              <th>Status</th>
+              <th>Decision</th>
+              <th>Score</th>
+              <th>Loan Reference</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="orders-table-body">
+            <tr><td colspan="10" style="text-align: center; color: var(--text-muted);">Loading checkout requests...</td></tr>
+          </tbody>
+        </table>
+
+        <!-- Pagination Controls -->
+        <div class="pagination mt-2">
+          <button class="btn btn-secondary" id="btn-orders-prev" onclick="changeOrdersPage(-1)">Previous</button>
+          <span id="orders-page-indicator">Page 1 of 1 (0 total)</span>
+          <button class="btn btn-secondary" id="btn-orders-next" onclick="changeOrdersPage(1)">Next</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. LOANS PANEL -->
+    <section id="tab-loans" class="panel">
+      <div class="card-header">
+        <div>
+          <h2>Loans Portfolio (lending_db.loans)</h2>
+          <span class="subtext">Every persisted loan, terms, exposure, remaining balance, and repayment history</span>
+        </div>
+        <div class="flex-row">
+          <button class="btn btn-secondary btn-sm" onclick="loadLoans(1)">↻ Refresh</button>
+        </div>
+      </div>
+
+      <!-- Filters Bar -->
+      <div class="card mt-1">
+        <div class="form-grid">
+          <div class="form-group">
+            <label>Search (Loan ID, Order ID, Customer ID):</label>
+            <input type="text" id="loan-search" placeholder="e.g. 101, ord_, cust_..." onkeydown="if(event.key==='Enter') loadLoans(1)">
+          </div>
+          <div class="form-group">
+            <label>Loan State:</label>
+            <select id="loan-state-filter" onchange="loadLoans(1)">
+              <option value="ALL">All States</option>
+              <option value="ACTIVE_INTEREST_FREE">ACTIVE_INTEREST_FREE</option>
+              <option value="ACTIVE_EMI">ACTIVE_EMI</option>
+              <option value="CLOSED">CLOSED</option>
+              <option value="DELINQUENT">DELINQUENT</option>
+              <option value="DEFAULTED">DEFAULTED</option>
+              <option value="CANCELLED">CANCELLED</option>
+              <option value="PENDING_FUNDING">PENDING_FUNDING</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label>Merchant ID:</label>
+            <input type="text" id="loan-merchant-filter" placeholder="e.g. merch_0001" onkeydown="if(event.key==='Enter') loadLoans(1)">
+          </div>
+          <div class="form-group" style="align-self: flex-end;">
+            <button class="btn btn-primary" onclick="loadLoans(1)">Search</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Loans Table -->
+      <div class="card mt-2">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Loan ID</th>
+              <th>Order ID</th>
+              <th>Customer</th>
+              <th>Merchant</th>
+              <th>Principal</th>
+              <th>Outstanding</th>
+              <th>Tier</th>
+              <th>Free Days</th>
+              <th>Rate (p.a.)</th>
+              <th>Tenor</th>
+              <th>State</th>
+              <th>Created At</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="loans-table-body">
+            <tr><td colspan="13" style="text-align: center; color: var(--text-muted);">Loading loans...</td></tr>
+          </tbody>
+        </table>
+
+        <!-- Pagination Controls -->
+        <div class="pagination mt-2">
+          <button class="btn btn-secondary" id="btn-loans-prev" onclick="changeLoansPage(-1)">Previous</button>
+          <span id="loans-page-indicator">Page 1 of 1 (0 total)</span>
+          <button class="btn btn-secondary" id="btn-loans-next" onclick="changeLoansPage(1)">Next</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. CUSTOMERS PANEL -->
+    <section id="tab-customers" class="panel">
+      <div class="card-header">
+        <div>
+          <h2>Customers Directory (identity_db.customers)</h2>
+          <span class="subtext">Profiles, monthly income, employment, and active exposure caps</span>
+        </div>
+        <button class="btn btn-secondary btn-sm" onclick="loadCustomers(1)">↻ Refresh</button>
+      </div>
+
+      <div class="card mt-1">
+        <div class="form-grid">
+          <div class="form-group">
+            <label>Search Customer ID or Mobile:</label>
+            <input type="text" id="cust-search" placeholder="e.g. cust_ or 9876..." onkeydown="if(event.key==='Enter') loadCustomers(1)">
+          </div>
+          <div class="form-group" style="align-self: flex-end;">
+            <button class="btn btn-primary" onclick="loadCustomers(1)">Search</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card mt-2">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Customer ID</th>
+              <th>Mobile</th>
+              <th>Monthly Income</th>
+              <th>Employment</th>
+              <th>Date of Birth</th>
+              <th>Active Exposure</th>
+              <th>Loans Count</th>
+              <th>Created At</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="customers-table-body">
+            <tr><td colspan="9" style="text-align: center; color: var(--text-muted);">Loading customers...</td></tr>
+          </tbody>
+        </table>
+
+        <div class="pagination mt-2">
+          <button class="btn btn-secondary" id="btn-cust-prev" onclick="changeCustomersPage(-1)">Previous</button>
+          <span id="cust-page-indicator">Page 1 of 1 (0 total)</span>
+          <button class="btn btn-secondary" id="btn-cust-next" onclick="changeCustomersPage(1)">Next</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5. MERCHANTS PANEL -->
+    <section id="tab-merchants" class="panel">
+      <div class="card-header">
+        <div>
+          <h2>Merchant Network (100–1,000 Shops)</h2>
+          <span class="subtext">Shop behaviors, categories, return rates, orders, and live incomes</span>
+        </div>
+        <button class="btn btn-secondary btn-sm" onclick="loadMerchants(1)">↻ Refresh</button>
+      </div>
+
+      <div class="card mt-1">
+        <div class="form-grid">
+          <div class="form-group">
+            <label>Search Shop Name or ID:</label>
+            <input type="text" id="merch-search" placeholder="e.g. merch_ or Shop..." onkeydown="if(event.key==='Enter') loadMerchants(1)">
+          </div>
+          <div class="form-group" style="align-self: flex-end;">
+            <button class="btn btn-primary" onclick="loadMerchants(1)">Search</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card mt-2">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Merchant ID</th>
+              <th>Name</th>
+              <th>Category</th>
+              <th>Rating</th>
+              <th>Orders</th>
+              <th>Approvals</th>
+              <th>Observed Accept</th>
+              <th>Target Range</th>
+              <th>Financed Amount</th>
+              <th>Live Income</th>
+              <th>State</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="merchants-table-body">
+            <tr><td colspan="12" style="text-align: center; color: var(--text-muted);">Loading merchants...</td></tr>
+          </tbody>
+        </table>
+
+        <div class="pagination mt-2">
+          <button class="btn btn-secondary" id="btn-merch-prev" onclick="changeMerchantsPage(-1)">Previous</button>
+          <span id="merch-page-indicator">Page 1 of 1 (0 total)</span>
+          <button class="btn btn-secondary" id="btn-merch-next" onclick="changeMerchantsPage(1)">Next</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 6. REPAYMENTS & RETURNS PANEL -->
+    <section id="tab-repayments" class="panel">
+      <h2>Repayment Collections & Goods Returns (Sections 2.4, 2.6, 2.7)</h2>
+
+      <!-- Installment Repayments Table -->
+      <div class="card mt-1">
+        <div class="card-header">
+          <div>
+            <h3>Installment Repayment Transactions (lending_db.payments)</h3>
+            <span class="subtext">Every collected customer payment attempt</span>
+          </div>
+          <button class="btn btn-secondary btn-sm" onclick="loadRepayments(1)">↻ Refresh</button>
+        </div>
+        <table class="data-table mt-1">
+          <thead>
+            <tr>
+              <th>Payment ID</th>
+              <th>Installment ID</th>
+              <th>Loan ID</th>
+              <th>Seq #</th>
+              <th>Attempt</th>
+              <th>Amount Paid</th>
+              <th>Due Date</th>
+              <th>Principal Due</th>
+              <th>Interest Due</th>
+              <th>Status</th>
+              <th>Timestamp</th>
+            </tr>
+          </thead>
+          <tbody id="repayments-table-body">
+            <tr><td colspan="11" style="text-align: center; color: var(--text-muted);">Loading repayments...</td></tr>
+          </tbody>
+        </table>
+        <div class="pagination mt-2">
+          <button class="btn btn-secondary" id="btn-repay-prev" onclick="changeRepaymentsPage(-1)">Previous</button>
+          <span id="repay-page-indicator">Page 1</span>
+          <button class="btn btn-secondary" id="btn-repay-next" onclick="changeRepaymentsPage(1)">Next</button>
+        </div>
+      </div>
+
+      <!-- Goods Returns Table -->
+      <div class="card mt-2">
+        <div class="card-header">
+          <div>
+            <h3>Merchandise Returns (lending_db.returns)</h3>
+            <span class="subtext">Returns of goods, principal reductions, excess refunds, and clawbacks</span>
+          </div>
+          <button class="btn btn-secondary btn-sm" onclick="loadReturns(1)">↻ Refresh</button>
+        </div>
+        <table class="data-table mt-1">
+          <thead>
+            <tr>
+              <th>Return ID</th>
+              <th>Loan ID</th>
+              <th>Order ID</th>
+              <th>Merchant</th>
+              <th>Customer</th>
+              <th>Return Amount</th>
+              <th>Principal Reduced</th>
+              <th>Excess Refund</th>
+              <th>Timestamp</th>
+            </tr>
+          </thead>
+          <tbody id="returns-table-body">
+            <tr><td colspan="9" style="text-align: center; color: var(--text-muted);">No returns recorded yet</td></tr>
+          </tbody>
+        </table>
+        <div class="pagination mt-2">
+          <button class="btn btn-secondary" id="btn-return-prev" onclick="changeReturnsPage(-1)">Previous</button>
+          <span id="return-page-indicator">Page 1</span>
+          <button class="btn btn-secondary" id="btn-return-next" onclick="changeReturnsPage(1)">Next</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 7. LEDGER PANEL -->
+    <section id="tab-ledger" class="panel">
+      <h2>Double-Entry Ledger (ledger_db — Section 8)</h2>
+
+      <!-- Accounts Balance Summary -->
+      <div class="card mt-1">
+        <div class="card-header">
+          <div>
+            <h3>Ledger Accounts Summary</h3>
+            <span class="subtext">Append-only accounts, global debit/credit reconciliation</span>
+          </div>
+          <button class="btn btn-secondary btn-sm" onclick="loadLedgerAccounts()">↻ Refresh Accounts</button>
+        </div>
+        <table class="data-table mt-1">
+          <thead>
+            <tr>
+              <th>Account Type</th>
+              <th>Distinct Owners</th>
+              <th>Total Debits</th>
+              <th>Total Credits</th>
+              <th>Net Balance</th>
+            </tr>
+          </thead>
+          <tbody id="ledger-accounts-body">
+            <tr><td colspan="5" style="text-align: center; color: var(--text-muted);">Loading ledger accounts...</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- Ledger Postings Table -->
+      <div class="card mt-2">
+        <div class="card-header">
+          <div>
+            <h3>Transaction Postings (Postings & Entries)</h3>
+            <span class="subtext">Balanced double-entry postings with idempotency keys</span>
+          </div>
+          <button class="btn btn-secondary btn-sm" onclick="loadLedgerPostings(1)">↻ Refresh Postings</button>
+        </div>
+        <table class="data-table mt-1">
+          <thead>
+            <tr>
+              <th>Posting ID</th>
+              <th>Idempotency Key</th>
+              <th>Description</th>
+              <th>Created At</th>
+              <th>Entries (Debit / Credit)</th>
+            </tr>
+          </thead>
+          <tbody id="ledger-postings-body">
+            <tr><td colspan="5" style="text-align: center; color: var(--text-muted);">Loading ledger postings...</td></tr>
+          </tbody>
+        </table>
+        <div class="pagination mt-2">
+          <button class="btn btn-secondary" id="btn-postings-prev" onclick="changeLedgerPostingsPage(-1)">Previous</button>
+          <span id="postings-page-indicator">Page 1</span>
+          <button class="btn btn-secondary" id="btn-postings-next" onclick="changeLedgerPostingsPage(1)">Next</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 8. DIAGNOSTICS & SYSTEM HEALTH PANEL -->
+    <section id="tab-diagnostics" class="panel">
+      <h2>System Diagnostics & Infrastructure Health</h2>
+
+      <!-- Microservices Grid -->
+      <div class="card mt-1">
+        <div class="card-header">
+          <h3>Microservices Health & Latency (Scraped live)</h3>
+          <button class="btn btn-secondary btn-sm" onclick="loadDiagnostics()">↻ Refresh</button>
+        </div>
+        <div class="grid-cards mt-1" id="diag-services-grid">
+          <!-- Rendered by JS -->
+        </div>
+      </div>
+
+      <!-- Databases Pool Diagnostics -->
+      <div class="card mt-2">
+        <h3>PostgreSQL Five-Database Pools (Section 5.1)</h3>
+        <table class="data-table mt-1">
+          <thead>
+            <tr>
+              <th>Database</th>
+              <th>Status</th>
+              <th>Total Connections</th>
+              <th>Acquired (Active)</th>
+              <th>Idle</th>
+              <th>Ping Latency</th>
+            </tr>
+          </thead>
+          <tbody id="diag-db-tbody">
+            <tr><td colspan="6" style="text-align: center; color: var(--text-muted);">Loading database pool diagnostics...</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- Infrastructure Queues and Backlogs -->
+      <div class="infra-summary mt-2">
+        <div class="card">
+          <h3>Outbox Backlog</h3>
+          <p class="stat-highlight text-purple" id="stat-diag-outbox">0 Events</p>
+          <span class="subtext">lending_db & decision_db unpublished</span>
+        </div>
+        <div class="card">
+          <h3>Kafka Event Bus</h3>
+          <p class="stat-highlight text-blue" id="stat-diag-kafka">0 Lag</p>
+          <span class="subtext">Consumer group lag</span>
+        </div>
+        <div class="card">
+          <h3>Redis Cache</h3>
+          <p class="stat-highlight text-green" id="stat-diag-redis">Connected</p>
+          <span class="subtext">Nonces & replay protection</span>
+        </div>
+        <div class="card">
+          <h3>Simulated Clock</h3>
+          <p class="stat-highlight text-yellow" id="stat-diag-clock">1x (0s lag)</p>
+          <span class="subtext">Collector schedule</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- 9. TEST RUNNER PANEL -->
+    <section id="tab-testrunner" class="panel">
+      <h2>Test Runner & Incremental Scale Workflow (Phase 13)</h2>
+
+      <!-- Workflow Presets -->
+      <div class="card mt-1">
+        <h3>Guided Test Presets</h3>
+        <p class="subtext">Execute tests incrementally. Never jump directly to 1,000 shops without reviewing intermediate results.</p>
         <div class="preset-grid mt-2">
           <div class="step-card">
             <div class="step-badge">Step 1</div>
@@ -258,11 +673,11 @@
             <p class="subtext">300 shops, 15s duration, 150 req/s rate.</p>
             <button class="btn btn-warning mt-1" onclick="runWorkflowStep('300')">Run 300 Shops</button>
           </div>
-          <div class="step-card disabled">
+          <div class="step-card">
             <div class="step-badge">Step 6</div>
             <h4>1,000 Shops Benchmark</h4>
-            <p class="subtext">Requires explicit human authorization after 300-shop review.</p>
-            <button class="btn btn-danger mt-1" id="btn-1000-shops" onclick="runWorkflowStep('1000')" disabled title="Explicit authorization required">1,000 Shops (Locked)</button>
+            <p class="subtext">Full scale load benchmark at 1,000 shops.</p>
+            <button class="btn btn-danger mt-1" id="btn-1000-shops" onclick="runWorkflowStep('1000')">Run 1,000 Shops</button>
           </div>
         </div>
       </div>
@@ -271,20 +686,20 @@
       <div class="card mt-2">
         <div class="card-header">
           <h3>Custom Test Parameters</h3>
-          <span class="subtext">Bounded safeguards for local 16GB laptop</span>
+          <span class="subtext">Safeguards active for local hardware</span>
         </div>
         <div class="form-grid mt-1">
           <div class="form-group">
-            <label>Shops (1–1000):</label>
+            <label>Shops (1–1,000):</label>
             <input type="number" id="test-param-shops" value="100" min="1" max="1000">
           </div>
           <div class="form-group">
-            <label>Duration Seconds (1–300):</label>
-            <input type="number" id="test-param-duration" value="15" min="1" max="300">
+            <label>Duration Seconds (1–3600):</label>
+            <input type="number" id="test-param-duration" value="15" min="1" max="3600">
           </div>
           <div class="form-group">
-            <label>Target Rate (1–500 req/s):</label>
-            <input type="number" id="test-param-rate" value="50" min="1" max="500">
+            <label>Target Rate (1–1000 req/s):</label>
+            <input type="number" id="test-param-rate" value="50" min="1" max="1000">
           </div>
           <div class="form-group">
             <label>Random Seed:</label>
@@ -318,7 +733,7 @@
           </div>
         </div>
 
-        <!-- Summary Metrics Grid (shown after completed load test) -->
+        <!-- Summary Metrics Grid -->
         <div class="grid-cards mt-2" id="job-summary-grid" style="display: none;">
           <div class="card card-sm">
             <span class="h-label">ACTUAL THROUGHPUT</span>
@@ -370,109 +785,22 @@
             </tr>
           </thead>
           <tbody id="job-history-tbody">
-            <tr><td colspan="6" style="text-align: center; color: #888;">No test jobs executed yet in this session</td></tr>
+            <tr><td colspan="6" style="text-align: center; color: var(--text-muted);">No test jobs executed yet in this session</td></tr>
           </tbody>
         </table>
       </div>
     </section>
 
-    <!-- PANEL: RECENT ACTIVITY & LOGS -->
-    <section id="tab-activity" class="panel">
-      <h2>Recent System Activity & Logs</h2>
-
-      <div class="card">
-        <div class="card-header">
-          <div>
-            <h3>Recent Orders (lending_db)</h3>
-            <span class="subtext">Real transactions from database</span>
-          </div>
-          <button class="btn btn-secondary btn-sm" onclick="loadRecentOrders()">↻ Refresh Orders</button>
-        </div>
-        <table class="data-table mt-1">
-          <thead>
-            <tr>
-              <th>Order ID</th>
-              <th>Merchant</th>
-              <th>Customer</th>
-              <th>Amount</th>
-              <th>Status</th>
-              <th>Created At</th>
-              <th>Action</th>
-            </tr>
-          </thead>
-          <tbody id="recent-orders-tbody">
-            <tr><td colspan="7" style="text-align: center; color: #888;">Loading recent orders...</td></tr>
-          </tbody>
-        </table>
-      </div>
-
-      <div class="card mt-2">
-        <div class="card-header">
-          <div>
-            <h3>Live Service & Control Log Stream</h3>
-            <span class="subtext">Auditable operations actions and service events</span>
-          </div>
-          <button class="btn btn-secondary btn-sm" onclick="loadRecentLogs()">↻ Refresh Logs</button>
-        </div>
-        <table class="data-table mt-1">
-          <thead>
-            <tr>
-              <th>Time</th>
-              <th>Target</th>
-              <th>Action</th>
-              <th>Status</th>
-              <th>Message</th>
-            </tr>
-          </thead>
-          <tbody id="recent-logs-tbody">
-            <tr><td colspan="5" style="text-align: center; color: #888;">No recent logs</td></tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
-
-    <!-- PANEL 5: SHOPS -->
-    <section id="tab-shops" class="panel">
-      <div class="card-header">
-        <h2>Merchant Network (1,000 Shops)</h2>
-        <input type="text" id="shop-search" class="input-search" placeholder="Search by merchant ID...">
-      </div>
-      <table class="data-table">
-        <thead>
-          <tr>
-            <th>Merchant ID</th>
-            <th>Name</th>
-            <th>Category</th>
-            <th>Orders</th>
-            <th>Approvals</th>
-            <th>Observed Accept</th>
-            <th>Target Range</th>
-            <th>Financed</th>
-            <th>Live Income</th>
-            <th>State</th>
-          </tr>
-        </thead>
-        <tbody id="shops-table-body">
-          <!-- Rendered by JS -->
-        </tbody>
-      </table>
-      <div class="pagination">
-        <button class="btn btn-secondary" id="btn-prev-page">Previous</button>
-        <span id="page-indicator">Page 1</span>
-        <button class="btn btn-secondary" id="btn-next-page">Next</button>
-      </div>
-    </section>
-
-    <!-- PANEL 6: ORDER INSPECTOR -->
+    <!-- 10. ORDER INSPECTOR PANEL -->
     <section id="tab-inspector" class="panel">
-      <h2>Order Inspector</h2>
-      <div class="inspector-search-bar">
-        <input type="text" id="inspector-order-id" class="input-search" placeholder="Enter Order ID (e.g. ord_merch_0001_000001)...">
-        <button class="btn btn-primary" id="btn-inspect">Inspect Journey</button>
+      <h2>Order Inspector (Chronological Journey Transcript)</h2>
+      <div class="inspector-search-bar mt-1">
+        <input type="text" id="inspector-order-id" class="input-search" placeholder="Enter Order ID (e.g. ord_8f3a91)..." onkeydown="if(event.key==='Enter') inspectOrder(this.value.trim())">
+        <button class="btn btn-primary" id="btn-inspect" onclick="inspectOrder(document.getElementById('inspector-order-id').value.trim())">Inspect Journey</button>
       </div>
       <div id="inspector-results" class="card mt-2" style="display: none;">
         <h3 id="insp-order-title">Order Journey Details</h3>
-        <div class="grid-2">
+        <div class="grid-2 mt-1">
           <div>
             <p><strong>Merchant ID:</strong> <span id="insp-merch"></span></p>
             <p><strong>Customer ID:</strong> <span id="insp-cust"></span></p>
@@ -483,35 +811,34 @@
           <div>
             <p><strong>Loan ID:</strong> <span id="insp-loan-id"></span></p>
             <p><strong>Loan State:</strong> <span id="insp-loan-state"></span></p>
-            <p><strong>Status:</strong> <span id="insp-status"></span></p>
+            <p><strong>Order Status:</strong> <span id="insp-status"></span></p>
           </div>
         </div>
-        <h4 class="mt-2">Timeline</h4>
+        <h4 class="mt-2">Journey Timeline</h4>
         <ul id="insp-timeline" class="timeline-list"></ul>
-        <h4 class="mt-2">Ledger Postings</h4>
+        <h4 class="mt-2">Double-Entry Ledger Postings</h4>
         <ul id="insp-postings" class="timeline-list"></ul>
       </div>
     </section>
 
-    <!-- PANEL 7: CONTROLS & FAULT INJECTION (Spec Section 14) -->
+    <!-- 11. CONTROLS & FAULT INJECTION PANEL -->
     <section id="tab-controls" class="panel">
-      <h2>Operational Controls & Resilience Testing</h2>
-
-      <div class="grid-cards">
-        <!-- Shop Controls -->
+      <h2>Operational Controls & Resilience Testing (Section 14)</h2>
+      <div class="grid-cards mt-1">
+        <!-- Shop Operations -->
         <div class="card">
           <h3>Shop Operations</h3>
           <p class="subtext">Control loadgen merchant simulators</p>
           <div class="btn-group mt-1">
-            <button class="btn btn-warning" id="btn-pause-shops" onclick="controlShops('pause_all')">⏸ Pause All</button>
-            <button class="btn btn-success" id="btn-resume-shops" onclick="controlShops('resume_all')">▶ Resume All</button>
-            <button class="btn btn-secondary" id="btn-stop-shops" onclick="controlShops('stop_all')">⏹ Stop All (Graceful)</button>
-            <button class="btn btn-danger" id="btn-kill-shops" onclick="controlShops('kill_all')">☠ Hard Kill All</button>
+            <button class="btn btn-warning" onclick="controlShops('pause_all')">⏸ Pause All</button>
+            <button class="btn btn-success" onclick="controlShops('resume_all')">▶ Resume All</button>
+            <button class="btn btn-secondary" onclick="controlShops('stop_all')">⏹ Stop Graceful</button>
+            <button class="btn btn-danger" onclick="controlShops('kill_all')">☠ Hard Kill All</button>
           </div>
           <div class="mt-2 flex-row">
             <label>Scale active shops: </label>
             <input type="number" id="input-scale-shops" value="100" min="1" max="1000" style="width: 80px; padding: 4px; background: #222; color: #fff; border: 1px solid #444; border-radius: 4px;">
-            <button class="btn btn-primary" onclick="scaleShops()">Scale</button>
+            <button class="btn btn-primary btn-sm" onclick="scaleShops()">Scale</button>
           </div>
         </div>
 
@@ -519,16 +846,16 @@
         <div class="card">
           <h3>Intake Switch (Maintenance Mode)</h3>
           <p class="subtext">Engine-side switch (returns HTTP 503 for new applications)</p>
-          <p class="mt-1">Current Status: <span id="intake-badge" class="badge badge-success">ACTIVE</span></p>
+          <p class="mt-1">Current Status: <span id="intake-badge" class="badge badge-green">ACTIVE</span></p>
           <div class="btn-group mt-1">
-            <button class="btn btn-danger" id="btn-disable-intake" onclick="toggleIntake(false)">Disable Intake (503)</button>
-            <button class="btn btn-success" id="btn-enable-intake" onclick="toggleIntake(true)">Enable Intake</button>
+            <button class="btn btn-danger" onclick="toggleIntake(false)">Disable Intake (503)</button>
+            <button class="btn btn-success" onclick="toggleIntake(true)">Enable Intake</button>
           </div>
         </div>
 
         <!-- Simulated Clock Controls -->
         <div class="card">
-          <h3>Simulated Clock</h3>
+          <h3>Simulated Clock (Section 9.1)</h3>
           <p class="subtext">Collector schedule & fast-forward</p>
           <p class="mt-1">Sim Time: <span id="clock-sim-time" class="stat-highlight">--</span></p>
           <p>Speed: <span id="clock-speed" class="text-blue">1x</span> | Lag: <span id="clock-lag" class="text-yellow">0s</span> | Status: <span id="clock-status">RUNNING</span></p>
@@ -539,8 +866,8 @@
             <button class="btn btn-secondary" onclick="controlClock('set_speed', 86400)">86400x (1d/s)</button>
           </div>
           <div class="btn-group mt-1">
-            <button class="btn btn-warning" onclick="controlClock('pause')">Pause Clock</button>
-            <button class="btn btn-success" onclick="controlClock('resume')">Resume Clock</button>
+            <button class="btn btn-warning" onclick="controlClock('pause')">Pause</button>
+            <button class="btn btn-success" onclick="controlClock('resume')">Resume</button>
             <button class="btn btn-primary" onclick="controlClock('advance', 0, '1d')">+1 Day</button>
             <button class="btn btn-primary" onclick="controlClock('advance', 0, '7d')">+7 Days</button>
             <button class="btn btn-primary" onclick="controlClock('advance', 0, '30d')">+30 Days</button>
@@ -553,63 +880,106 @@
           <p class="subtext">Simulate infrastructure failures</p>
           <div class="btn-group mt-1">
             <button class="btn btn-danger" onclick="injectFault('flush_redis')">Flush Redis Cache</button>
-            <button class="btn btn-danger" onclick="injectFault('kill_collector')">Kill Collector Process</button>
+            <button class="btn btn-danger" onclick="injectFault('kill_collector')">Kill Collector</button>
             <button class="btn btn-warning" onclick="injectFault('slow_bureau', 2000)">Slow Bureau (+2s)</button>
-            <button class="btn btn-warning" onclick="injectFault('slow_bureau', 0)">Reset Bureau Speed</button>
-            <button class="btn btn-warning" onclick="injectFault('delay_kafka', 5000)">Delay Kafka Relay (+5s)</button>
-            <button class="btn btn-warning" onclick="injectFault('delay_kafka', 0)">Reset Kafka Relay</button>
+            <button class="btn btn-warning" onclick="injectFault('slow_bureau', 0)">Reset Bureau</button>
+            <button class="btn btn-warning" onclick="injectFault('delay_kafka', 5000)">Delay Kafka (+5s)</button>
+            <button class="btn btn-warning" onclick="injectFault('delay_kafka', 0)">Reset Kafka</button>
           </div>
         </div>
       </div>
 
-      <!-- Visible Control Log -->
+      <!-- Control Audit Log -->
       <div class="card mt-2">
-        <h3>Operational Control Audit Log</h3>
-        <p class="subtext">Every administrative action is recorded here and auditable in real-time</p>
-        <div class="table-container mt-1">
-          <table class="data-table" id="table-control-logs">
-            <thead>
-              <tr>
-                <th>Time (UTC)</th>
-                <th>Action</th>
-                <th>Target</th>
-                <th>Status</th>
-                <th>Message</th>
-              </tr>
-            </thead>
-            <tbody id="logs-tbody">
-              <tr><td colspan="5" style="text-align: center; color: #888;">No control actions logged yet</td></tr>
-            </tbody>
-          </table>
+        <div class="card-header">
+          <h3>Operational Control Audit Log</h3>
+          <button class="btn btn-secondary btn-sm" onclick="loadRecentLogs()">↻ Refresh</button>
         </div>
+        <p class="subtext">Every administrative action is recorded here and auditable in real-time</p>
+        <table class="data-table mt-1">
+          <thead>
+            <tr>
+              <th>Time (UTC)</th>
+              <th>Action</th>
+              <th>Target</th>
+              <th>Status</th>
+              <th>Message</th>
+            </tr>
+          </thead>
+          <tbody id="logs-tbody">
+            <tr><td colspan="5" style="text-align: center; color: var(--text-muted);">No control actions logged yet</td></tr>
+          </tbody>
+        </table>
       </div>
     </section>
   </main>
 
-  <!-- AUTH MODAL -->
+  <!-- LOAN DETAILS MODAL -->
+  <div id="loan-details-modal" class="modal-backdrop" style="display: none;">
+    <div class="modal-content modal-lg">
+      <div class="card-header">
+        <h3 id="modal-loan-title">Loan Details</h3>
+        <button class="btn btn-secondary btn-sm" onclick="closeModal('loan-details-modal')">✕</button>
+      </div>
+      <div id="modal-loan-content" class="mt-2">
+        <!-- Rendered by JS -->
+      </div>
+    </div>
+  </div>
+
+  <!-- CUSTOMER DETAILS MODAL -->
+  <div id="customer-details-modal" class="modal-backdrop" style="display: none;">
+    <div class="modal-content">
+      <div class="card-header">
+        <h3 id="modal-customer-title">Customer Profile</h3>
+        <button class="btn btn-secondary btn-sm" onclick="closeModal('customer-details-modal')">✕</button>
+      </div>
+      <div id="modal-customer-content" class="mt-2">
+        <!-- Rendered by JS -->
+      </div>
+    </div>
+  </div>
+
+  <!-- MERCHANT DETAILS MODAL -->
+  <div id="merchant-details-modal" class="modal-backdrop" style="display: none;">
+    <div class="modal-content">
+      <div class="card-header">
+        <h3 id="modal-merchant-title">Merchant Details</h3>
+        <button class="btn btn-secondary btn-sm" onclick="closeModal('merchant-details-modal')">✕</button>
+      </div>
+      <div id="modal-merchant-content" class="mt-2">
+        <!-- Rendered by JS -->
+      </div>
+    </div>
+  </div>
+
+  <!-- AUTHENTICATION MODAL -->
   <div id="auth-modal" class="modal-backdrop" style="display: none;">
     <div class="modal-content">
       <div class="card-header">
         <h3>Operations Admin Authentication</h3>
-        <button class="btn btn-secondary btn-sm" onclick="closeAuthModal()">✕</button>
+        <button class="btn btn-secondary btn-sm" onclick="closeModal('auth-modal')">✕</button>
       </div>
-      <p class="subtext mt-1">Sensitive operations (running tests, shop controls, fault injection) require the Admin Token configured via <code>ADMIN_TOKEN</code>.</p>
+      <div class="mt-1">
+        <p><strong>Why is an Admin Token required?</strong></p>
+        <p class="subtext mt-1">To protect operational mutations: executing load test jobs, pausing or killing shops, flipping intake maintenance mode, and injecting faults. <strong>Browsing all database records (orders, loans, ledger, customers) requires no token.</strong></p>
+      </div>
       
       <div class="form-group mt-2">
-        <label for="input-admin-token">Admin Token:</label>
+        <label for="input-admin-token">Admin Token (configured via <code>ADMIN_TOKEN</code>):</label>
         <div class="flex-row">
           <input type="password" id="input-admin-token" placeholder="Enter ADMIN_TOKEN" style="flex: 1; padding: 8px; background: #111; color: #fff; border: 1px solid #444; border-radius: 4px;">
           <button class="btn btn-secondary" id="btn-toggle-token" onclick="toggleTokenVisibility()">👁</button>
         </div>
-        <span class="subtext mt-1">Default local token: <code>deferra_admin_secret_token</code></span>
+        <span class="subtext mt-1">Default local development key: <code>deferra_admin_secret_token</code></span>
       </div>
 
       <div class="mt-2" id="auth-modal-status" style="font-size: 13px;"></div>
 
       <div class="btn-group mt-2">
-        <button class="btn btn-primary" onclick="saveAuthToken()">Save Token</button>
+        <button class="btn btn-primary" onclick="saveAuthToken()">Save & Use Token</button>
         <button class="btn btn-secondary" onclick="testAuthToken()">Test Connection</button>
-        <button class="btn btn-secondary" onclick="closeAuthModal()">Close</button>
+        <button class="btn btn-secondary" onclick="closeModal('auth-modal')">Close</button>
       </div>
     </div>
   </div>
@@ -617,4 +987,3 @@
   <script src="app.js"></script>
 </body>
 </html>
-

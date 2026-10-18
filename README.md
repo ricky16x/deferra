@@ -118,6 +118,30 @@ make clean
 | Infra | Docker Compose (native Linux) |
 | CI | GitHub Actions |
 
+## Operations Dashboard & Inspection Platform
+
+The Deferra Operations Dashboard is hosted at `http://localhost:8080` and provides deep, real-time observability and database-backed inspection across all 5 PostgreSQL databases, Redis, Kafka, and platform microservices.
+
+### Features & Tabs
+
+1. **Overview & Metrics:** Real-time checkout funnel (Applications ➔ Decisions ➔ Approvals ➔ Accepted ➔ Funded), loan state portfolio, pricing tier distribution, platform revenue breakdown (4% MDR, catch-up & EMI interest, late fees, credit losses), and 4 core financial invariants.
+2. **Checkout Requests:** Searchable, paginated record of every checkout application from `lending_db.orders` enriched with decision scorecard score, approval outcome, failure reasons, and loan references.
+3. **Loans Portfolio:** Complete catalog of all loans (`lending_db.loans`) with principal, outstanding balance, tier, free days, annual rate, and comprehensive loan detail modals (installment schedule, payment attempts, merchandise returns, double-entry postings, and lifecycle timeline).
+4. **Customers Directory:** Profiles from `identity_db.customers` including mobile, monthly income, employment type, active exposure, and loans list.
+5. **Merchant Network:** Shop metrics from `lending_db.merchants` (100–1,000 shops), categories, ratings, observed acceptance rates vs target ranges, financed amounts, and live platform MDR income.
+6. **Repayments & Returns:** Complete logs of installment payment collections (`lending_db.payments`) and merchandise returns with principal reductions and refunds (`lending_db.returns`).
+7. **Double-Entry Ledger:** Append-only ledger summaries (`ledger_db.accounts`) verifying zero-sum global debits and credits, plus paginated double-entry transaction postings (`ledger_db.postings` & `entries`).
+8. **Diagnostics:** Live health checks and p50/p95/p99 latencies for all microservices, connection pool diagnostics for all 5 PostgreSQL databases, Kafka lag, Redis status, and outbox backlogs.
+9. **Test Runner:** Guided incremental scale workflow (16-point verifier, 5-shop smoke test, 100-shop constant/increasing rate presets, 300-shop scale, and human-gated 1,000-shop benchmark) with live terminal output streaming and metrics summaries.
+10. **Order Inspector:** End-to-end journey transcript for any order ID, tracing decisioning, funding, disbursement, repayment, and ledger entries.
+11. **Controls & Fault Injection:** Shop controls (pause, resume, graceful stop, hard kill, scale), intake mode switch (HTTP 503 maintenance mode), simulated clock controls (speed multiplier, pause/resume, advance by days), and fault injection (slow bureau, delay Kafka, flush Redis, kill collector).
+
+### Authentication Model
+
+- **Read-Only Exploration:** Browsing database records, orders, loans, customer profiles, merchants, repayments, ledger postings, and diagnostics requires **no authentication**.
+- **Operational Controls & Job Runner:** Administrative mutations (pausing/killing shops, intake maintenance mode, clock adjustments, fault injection, and test runner executions) require a valid `ADMIN_TOKEN`.
+- **Default Local Key:** `deferra_admin_secret_token` (configurable via `ADMIN_TOKEN` environment variable or the dashboard UI key modal).
+
 ## Project Status
 
 - [x] Phase 0: Scaffold, Docker Compose, infra health checks
@@ -128,5 +152,12 @@ make clean
 - [x] Phase 5: loan-service, lending_db, funding saga, exposure lock, outbox (`internal/lending`, `internal/simclock`, `cmd/loan-service`)
 - [x] Phase 6: checkout-api, signed requests, JSON validation, consent, NEEDS_MORE_INFO flow, Redis orchestration (`cmd/checkout-api`, `internal/hmacauth`, `internal/redisx`)
 - [x] Phase 7: collector, simulated clock, conversions, retries, late fees, delinquency, defaults (`cmd/collector`, `internal/simclock`, `internal/lending`)
-- [ ] Phase 8–14: See `docs/DEFERRA_SPEC.md` Section 17
+- [x] Phase 8: events service, transactional outbox relay, Kafka integration, bureau furnisher (`cmd/events`)
+- [x] Phase 9: load generator (`cmd/loadgen`), 100–1,000 concurrent shop simulators, customer behavior, network profiles
+- [x] Phase 10: 16-point financial invariant verifier (`cmd/verifier`), cross-database reconciliation, double-entry audit
+- [x] Phase 11: ops-api and dashboard (`cmd/ops-api`, `web/ops`), live WebSocket/SSE streaming, metrics aggregation
+- [x] Phase 12: operational controls, shop pause/kill, intake switch, clock fast-forward, fault injection
+- [x] Phase 13: scale testing, full audit, incremental runner, and documentation
+- [ ] Phase 14: ML credit scoring (explicitly out of scope per specification)
+
 

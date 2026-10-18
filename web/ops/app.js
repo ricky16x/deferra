@@ -1,26 +1,38 @@
-// Deferra Ops Dashboard — Vanilla JS Frontend (Phase 11 & Phase 12 & Phase 13)
+// Deferra Operations Dashboard — Full Implementation (Phases 11, 12, 13)
 
-let currentPage = 1;
-let currentSearch = "";
+// Pagination State
+let ordersPage = 1;
+let loansPage = 1;
+let customersPage = 1;
+let merchantsPage = 1;
+let repaymentsPage = 1;
+let returnsPage = 1;
+let postingsPage = 1;
+
+// Job Runner State
 let currentJobId = null;
 let jobPollInterval = null;
 let jobStartTime = null;
 let timerInterval = null;
 
-// Currency formatter for integer paise -> INR (₹)
+// Currency & Data Formatters
 function formatPaise(paise) {
   if (paise === undefined || paise === null) return "₹0";
   const inr = Math.floor(paise / 100);
   return "₹" + inr.toLocaleString("en-IN");
 }
 
-// Format percent
 function formatPct(val) {
   if (val === undefined || isNaN(val)) return "0.0%";
-  return val.toFixed(1) + "%";
+  return Number(val).toFixed(1) + "%";
 }
 
-// Format date time
+function formatScore(score) {
+  if (score === undefined || score === null || isNaN(score) || score <= 0) return "-";
+  if (score > 10) return (score / 100).toFixed(2);
+  return Number(score).toFixed(2);
+}
+
 function formatDateTime(isoStr) {
   if (!isoStr) return "-";
   try {
@@ -31,7 +43,40 @@ function formatDateTime(isoStr) {
   }
 }
 
-// Tab Switching
+function formatFullDate(isoStr) {
+  if (!isoStr) return "-";
+  try {
+    const d = new Date(isoStr);
+    return d.toISOString().substring(0, 10);
+  } catch (e) {
+    return isoStr;
+  }
+}
+
+// Modal Helpers
+function openModal(id) {
+  const el = document.getElementById(id);
+  if (el) el.style.display = "flex";
+}
+
+function closeModal(id) {
+  const el = document.getElementById(id);
+  if (el) el.style.display = "none";
+}
+
+// Close modals on escape key or clicking backdrop
+window.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    document.querySelectorAll(".modal-backdrop").forEach(m => m.style.display = "none");
+  }
+});
+window.addEventListener("click", (e) => {
+  if (e.target.classList.contains("modal-backdrop")) {
+    e.target.style.display = "none";
+  }
+});
+
+// Tab Navigation
 document.querySelectorAll(".tab-btn").forEach(btn => {
   btn.addEventListener("click", () => {
     document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
@@ -41,16 +86,29 @@ document.querySelectorAll(".tab-btn").forEach(btn => {
     const panel = document.getElementById(target);
     if (panel) panel.classList.add("active");
 
-    // Contextual refresh on tab switch
-    if (target === "tab-activity") {
-      loadRecentOrders();
-      loadRecentLogs();
+    // Dynamic data loading on tab switch
+    if (target === "tab-overview") {
+      pollStats();
+    } else if (target === "tab-requests") {
+      loadOrders(1);
+    } else if (target === "tab-loans") {
+      loadLoans(1);
+    } else if (target === "tab-customers") {
+      loadCustomers(1);
+    } else if (target === "tab-merchants") {
+      loadMerchants(1);
+    } else if (target === "tab-repayments") {
+      loadRepayments(1);
+      loadReturns(1);
+    } else if (target === "tab-ledger") {
+      loadLedgerAccounts();
+      loadLedgerPostings(1);
+    } else if (target === "tab-diagnostics") {
+      loadDiagnostics();
     } else if (target === "tab-testrunner") {
       loadJobHistory();
-    } else if (target === "tab-shops") {
-      loadShops();
-    } else if (target === "tab-correctness") {
-      loadVerifierReport();
+    } else if (target === "tab-controls") {
+      loadRecentLogs();
     }
   });
 });
@@ -80,17 +138,11 @@ function updateAuthPillStatus(verified) {
 }
 
 function openAuthModal() {
-  const modal = document.getElementById("auth-modal");
   const input = document.getElementById("input-admin-token");
   const statusDiv = document.getElementById("auth-modal-status");
   if (input) input.value = getAdminToken();
   if (statusDiv) statusDiv.innerHTML = "";
-  if (modal) modal.style.display = "flex";
-}
-
-function closeAuthModal() {
-  const modal = document.getElementById("auth-modal");
-  if (modal) modal.style.display = "none";
+  openModal("auth-modal");
 }
 
 function toggleTokenVisibility() {
@@ -137,7 +189,7 @@ async function testAuthToken() {
       if (statusDiv) statusDiv.innerHTML = '<span class="text-green">✓ Valid Admin Token! Successfully authenticated.</span>';
       updateAuthPillStatus(true);
     } else {
-      if (statusDiv) statusDiv.innerHTML = '<span class="text-red">✗ Authentication failed (HTTP ' + res.status + '). Verify token matches ADMIN_TOKEN.</span>';
+      if (statusDiv) statusDiv.innerHTML = '<span class="text-red">✗ Authentication failed (HTTP ' + res.status + '). Ensure token matches ADMIN_TOKEN.</span>';
       updateAuthPillStatus(false);
     }
   } catch (err) {
@@ -150,7 +202,7 @@ if (authPill) {
   authPill.addEventListener("click", openAuthModal);
 }
 
-// Authenticated fetch wrapper
+// Authenticated fetch wrapper for administrative mutations only
 async function adminFetch(url, body, method = "POST") {
   const token = getAdminToken();
   let opts = {
@@ -169,7 +221,7 @@ async function adminFetch(url, body, method = "POST") {
     updateAuthPillStatus(false);
     openAuthModal();
     const statusDiv = document.getElementById("auth-modal-status");
-    if (statusDiv) statusDiv.innerHTML = '<span class="text-red">Operation requires valid Admin Token. Please enter or update token.</span>';
+    if (statusDiv) statusDiv.innerHTML = '<span class="text-red">Administrative action requires valid Admin Token. Please enter or update token.</span>';
     throw new Error("HTTP 401 Unauthorized: Invalid Admin Token");
   } else if (res.ok) {
     updateAuthPillStatus(true);
@@ -178,7 +230,7 @@ async function adminFetch(url, body, method = "POST") {
 }
 
 // ==========================================
-// METRICS & DASHBOARD UI UPDATES
+// 1. OVERVIEW & METRICS
 // ==========================================
 function updateUI(data) {
   if (!data) return;
@@ -256,25 +308,6 @@ function updateUI(data) {
   updateCorrectnessCard("cor-oneloan", data.one_loan_per_order_pass);
   updateCorrectnessCard("cor-exposure", data.exposure_cap_pass);
 
-  // Health Services Grid
-  renderServices(data.services || {});
-
-  // Infra Summary cards
-  const pgStat = document.getElementById("stat-pg-pool");
-  if (pgStat) pgStat.textContent = data.postgres_status || "Connected";
-
-  const redisStat = document.getElementById("stat-redis");
-  if (redisStat) redisStat.textContent = data.redis_status || "Connected";
-
-  const kafkaStat = document.getElementById("stat-kafka");
-  if (kafkaStat) kafkaStat.textContent = (data.kafka_lag || 0) + " Lag (" + (data.kafka_status || "Connected") + ")";
-
-  const outboxStat = document.getElementById("stat-outbox");
-  if (outboxStat) outboxStat.textContent = (data.outbox_backlog || 0) + " Events";
-
-  const clockStat = document.getElementById("stat-collector");
-  if (clockStat) clockStat.textContent = (data.clock_speed || 1) + "x (" + ((data.clock_lag_ms || 0) / 1000).toFixed(1) + "s lag)";
-
   // Intake status badge (Phase 12)
   const intakeBadge = document.getElementById("intake-badge");
   if (intakeBadge) {
@@ -289,13 +322,24 @@ function updateUI(data) {
 
   // Simulated clock (Phase 12)
   const cTime = document.getElementById("clock-sim-time");
-  if (cTime && data.clock_sim_time) cTime.textContent = data.clock_sim_time;
+  const simTimeVal = data.clock_sim_time || data.sim_time;
+  if (cTime && simTimeVal) {
+    cTime.textContent = formatDateTime(simTimeVal);
+  }
   const cSpeed = document.getElementById("clock-speed");
-  if (cSpeed && data.clock_speed !== undefined) cSpeed.textContent = data.clock_speed + "x";
+  if (cSpeed && data.clock_speed !== undefined) {
+    cSpeed.textContent = data.clock_speed + "x";
+  }
   const cLag = document.getElementById("clock-lag");
-  if (cLag && data.clock_lag_ms !== undefined) cLag.textContent = (data.clock_lag_ms / 1000).toFixed(1) + "s";
+  if (cLag) {
+    cLag.textContent = data.collector_lag || (data.clock_lag_ms !== undefined ? (data.clock_lag_ms / 1000).toFixed(1) + "s" : "0s");
+  }
   const cStatus = document.getElementById("clock-status");
-  if (cStatus && data.clock_status) cStatus.textContent = data.clock_status;
+  if (cStatus) {
+    const isPaused = data.clock_paused === true || data.clock_status === "PAUSED";
+    cStatus.textContent = isPaused ? "PAUSED" : "RUNNING";
+    cStatus.style.color = isPaused ? "var(--accent-yellow)" : "var(--accent-green)";
+  }
 
   // Control Logs (Phase 12)
   if (data.control_logs) {
@@ -317,32 +361,6 @@ function updateCorrectnessCard(id, pass) {
   }
 }
 
-function renderServices(services) {
-  const container = document.getElementById("services-grid");
-  if (!container) return;
-
-  const names = Object.keys(services).sort();
-  if (names.length === 0) return;
-
-  container.innerHTML = names.map(name => {
-    const s = services[name];
-    const isUp = s.status === "UP";
-    const statusClass = isUp ? "badge-green" : "badge-red";
-    return `
-      <div class="card">
-        <div class="card-header">
-          <h3>${s.name}</h3>
-          <span class="badge ${statusClass}">${s.status}</span>
-        </div>
-        <p><strong>Latency (p50):</strong> ${s.latency_p50 || "1ms"}</p>
-        <p><strong>Latency (p99):</strong> ${s.latency_p99 || "5ms"}</p>
-        <p><strong>Error Rate:</strong> ${s.error_rate || "0.0%"}</p>
-        <span class="subtext">Last checked: ${s.last_checked || "just now"}</span>
-      </div>
-    `;
-  }).join("");
-}
-
 // Manual Refresh button
 const btnManualRefresh = document.getElementById("btn-manual-refresh");
 if (btnManualRefresh) {
@@ -352,10 +370,6 @@ if (btnManualRefresh) {
     try {
       await fetch("/api/refresh", { method: "POST" });
       await pollStats();
-      await loadShops();
-      await loadRecentOrders();
-      await loadRecentLogs();
-      await loadVerifierReport();
     } catch (err) {
       console.warn("Manual refresh failed:", err);
     } finally {
@@ -365,173 +379,942 @@ if (btnManualRefresh) {
   });
 }
 
-// ==========================================
-// SHOPS TABLE (PAGINATION & SEARCH)
-// ==========================================
-async function loadShops() {
+async function pollStats() {
   try {
-    const res = await fetch(`/api/shops?page=${currentPage}&limit=15&search=${encodeURIComponent(currentSearch)}`);
+    const res = await fetch("/api/stats");
+    if (res.ok) {
+      const data = await res.json();
+      updateUI(data);
+    }
+  } catch (e) {}
+}
+
+// ==========================================
+// 2. CHECKOUT REQUESTS (lending_db.orders)
+// ==========================================
+async function loadOrders(page = 1) {
+  ordersPage = page;
+  const search = document.getElementById("req-search") ? document.getElementById("req-search").value.trim() : "";
+  const status = document.getElementById("req-status-filter") ? document.getElementById("req-status-filter").value : "ALL";
+  const merchant = document.getElementById("req-merchant-filter") ? document.getElementById("req-merchant-filter").value.trim() : "";
+
+  const tbody = document.getElementById("orders-table-body");
+  if (tbody) tbody.innerHTML = `<tr><td colspan="10" style="text-align: center; color: var(--text-muted);">Loading checkout requests...</td></tr>`;
+
+  try {
+    const query = new URLSearchParams({
+      page: ordersPage,
+      limit: 15,
+      search: search,
+      status: status,
+      merchant_id: merchant
+    });
+    const res = await fetch(`/api/orders?${query.toString()}`);
     if (!res.ok) return;
     const data = await res.json();
-    const tbody = document.getElementById("shops-table-body");
     if (!tbody) return;
 
-    if (!data.shops || data.shops.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="10" style="text-align:center; color: var(--text-muted);">No shops found</td></tr>`;
+    if (!data.orders || data.orders.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="10" style="text-align: center; color: var(--text-muted);">No checkout requests found</td></tr>`;
+      updateOrdersPagination(0, ordersPage, 15);
       return;
     }
 
-    tbody.innerHTML = data.shops.map(m => `
+    tbody.innerHTML = data.orders.map(o => {
+      const statusBadge = (o.status === "FUNDED" || o.status === "ACCEPTED") ? "badge-green" : (o.status === "REJECTED" || o.status === "CANCELLED" ? "badge-red" : "badge-blue");
+      const decBadge = o.decision_outcome === "APPROVED" ? "badge-green" : (o.decision_outcome === "DECLINED" ? "badge-red" : "badge-yellow");
+      const scoreStr = formatScore(o.decision_score);
+      const loanRef = o.loan_id ? `<a href="#" onclick="viewLoanDetails('${o.loan_id}'); return false;">#${o.loan_id} (${o.loan_state || "ACTIVE"})</a>` : "-";
+
+      return `
+        <tr>
+          <td><code>${o.order_id}</code></td>
+          <td>${formatDateTime(o.created_at)}</td>
+          <td><code>${o.merchant_id}</code></td>
+          <td><code>${o.customer_id}</code></td>
+          <td><strong>${formatPaise(o.amount)}</strong></td>
+          <td><span class="badge ${statusBadge}">${o.status}</span></td>
+          <td><span class="badge ${decBadge}">${o.decision_outcome || "PENDING"}</span></td>
+          <td>${scoreStr}</td>
+          <td>${loanRef}</td>
+          <td>
+            <button class="btn btn-secondary btn-sm" onclick="inspectOrder('${o.order_id}')">Inspect</button>
+          </td>
+        </tr>
+      `;
+    }).join("");
+
+    updateOrdersPagination(data.total || 0, data.page || ordersPage, data.limit || 15);
+  } catch (err) {
+    console.warn("Failed to load orders:", err);
+    if (tbody) tbody.innerHTML = `<tr><td colspan="10" style="text-align: center; color: var(--accent-red);">Error loading orders: ${err.message}</td></tr>`;
+  }
+}
+
+function updateOrdersPagination(total, page, limit) {
+  const maxPage = Math.max(1, Math.ceil(total / limit));
+  const ind = document.getElementById("orders-page-indicator");
+  if (ind) ind.textContent = `Page ${page} of ${maxPage} (${total} total)`;
+  const btnPrev = document.getElementById("btn-orders-prev");
+  if (btnPrev) btnPrev.disabled = (page <= 1);
+  const btnNext = document.getElementById("btn-orders-next");
+  if (btnNext) btnNext.disabled = (page >= maxPage);
+}
+
+function changeOrdersPage(delta) {
+  ordersPage = Math.max(1, ordersPage + delta);
+  loadOrders(ordersPage);
+}
+
+// ==========================================
+// 3. LOANS PORTFOLIO (lending_db.loans)
+// ==========================================
+async function loadLoans(page = 1) {
+  loansPage = page;
+  const search = document.getElementById("loan-search") ? document.getElementById("loan-search").value.trim() : "";
+  const state = document.getElementById("loan-state-filter") ? document.getElementById("loan-state-filter").value : "ALL";
+  const merchant = document.getElementById("loan-merchant-filter") ? document.getElementById("loan-merchant-filter").value.trim() : "";
+
+  const tbody = document.getElementById("loans-table-body");
+  if (tbody) tbody.innerHTML = `<tr><td colspan="13" style="text-align: center; color: var(--text-muted);">Loading loans portfolio...</td></tr>`;
+
+  try {
+    const query = new URLSearchParams({
+      page: loansPage,
+      limit: 15,
+      search: search,
+      state: state,
+      merchant_id: merchant
+    });
+    const res = await fetch(`/api/loans?${query.toString()}`);
+    if (!res.ok) return;
+    const data = await res.json();
+    if (!tbody) return;
+
+    if (!data.loans || data.loans.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="13" style="text-align: center; color: var(--text-muted);">No loans found</td></tr>`;
+      updateLoansPagination(0, loansPage, 15);
+      return;
+    }
+
+    tbody.innerHTML = data.loans.map(l => {
+      const loanId = l.loan_id || l.id;
+      const tierVal = l.pricing_tier || l.tier;
+      const outstandingVal = l.outstanding_balance !== undefined ? l.outstanding_balance : 0;
+      const stateBadge = (l.state === "ACTIVE_INTEREST_FREE" || l.state === "CLOSED") ? "badge-green" : (l.state === "DELINQUENT" || l.state === "DEFAULTED" ? "badge-red" : "badge-blue");
+      const annualRatePct = (l.annual_rate_bps !== undefined) ? (l.annual_rate_bps / 100).toFixed(1) + "%" : "-";
+
+      return `
+        <tr>
+          <td><code>#${loanId}</code></td>
+          <td><code>${l.order_id}</code></td>
+          <td><code>${l.customer_id}</code></td>
+          <td><code>${l.merchant_id}</code></td>
+          <td><strong>${formatPaise(l.principal)}</strong></td>
+          <td class="${outstandingVal > 0 ? 'text-yellow' : 'text-green'}"><strong>${formatPaise(outstandingVal)}</strong></td>
+          <td><span class="tag">Tier ${tierVal}</span></td>
+          <td>${l.free_days}d</td>
+          <td>${annualRatePct}</td>
+          <td>${l.tenor_months}m</td>
+          <td><span class="badge ${stateBadge}">${l.state}</span></td>
+          <td>${formatDateTime(l.created_at)}</td>
+          <td>
+            <button class="btn btn-secondary btn-sm" onclick="viewLoanDetails('${loanId}')">Details</button>
+          </td>
+        </tr>
+      `;
+    }).join("");
+
+    updateLoansPagination(data.total || 0, data.page || loansPage, data.limit || 15);
+  } catch (err) {
+    console.warn("Failed to load loans:", err);
+    if (tbody) tbody.innerHTML = `<tr><td colspan="13" style="text-align: center; color: var(--accent-red);">Error loading loans: ${err.message}</td></tr>`;
+  }
+}
+
+function updateLoansPagination(total, page, limit) {
+  const maxPage = Math.max(1, Math.ceil(total / limit));
+  const ind = document.getElementById("loans-page-indicator");
+  if (ind) ind.textContent = `Page ${page} of ${maxPage} (${total} total)`;
+  const btnPrev = document.getElementById("btn-loans-prev");
+  if (btnPrev) btnPrev.disabled = (page <= 1);
+  const btnNext = document.getElementById("btn-loans-next");
+  if (btnNext) btnNext.disabled = (page >= maxPage);
+}
+
+function changeLoansPage(delta) {
+  loansPage = Math.max(1, loansPage + delta);
+  loadLoans(loansPage);
+}
+
+// Detailed Loan Inspection Modal
+async function viewLoanDetails(loanId) {
+  if (!loanId) return;
+  const title = document.getElementById("modal-loan-title");
+  const content = document.getElementById("modal-loan-content");
+  if (title) title.textContent = `Loan #${loanId} Comprehensive Breakdown`;
+  if (content) content.innerHTML = `<p style="color: var(--text-muted); text-align: center; padding: 20px;">Fetching loan schedule, payments, returns, and ledger entries...</p>`;
+  openModal("loan-details-modal");
+
+  try {
+    const res = await fetch(`/api/loans/${encodeURIComponent(loanId)}`);
+    if (!res.ok) {
+      if (content) content.innerHTML = `<p class="text-red" style="padding: 20px;">Loan #${loanId} not found.</p>`;
+      return;
+    }
+    const data = await res.json();
+    const l = data.loan || {};
+    const dec = data.decision || {};
+    const insts = data.installments || [];
+    const pmts = data.payments || [];
+    const rets = data.returns || [];
+    const posts = data.postings || [];
+    const timeline = data.timeline || [];
+
+    const currentLoanId = l.loan_id || l.id || loanId;
+    const tierVal = l.pricing_tier || l.tier;
+    const stateBadge = (l.state === "ACTIVE_INTEREST_FREE" || l.state === "CLOSED") ? "badge-green" : (l.state === "DELINQUENT" || l.state === "DEFAULTED" ? "badge-red" : "badge-blue");
+    const ratePct = (l.annual_rate_bps !== undefined) ? (l.annual_rate_bps / 100).toFixed(2) + "% p.a." : "-";
+    const scoreVal = formatScore(dec.score);
+
+    if (content) {
+      content.innerHTML = `
+        <!-- Loan Overview Summary -->
+        <div class="grid-cards">
+          <div class="card card-sm">
+            <span class="h-label">PRINCIPAL</span>
+            <span class="h-val text-green">${formatPaise(l.principal)}</span>
+            <span class="subtext">Original financed amount</span>
+          </div>
+          <div class="card card-sm">
+            <span class="h-label">OUTSTANDING BALANCE</span>
+            <span class="h-val ${l.outstanding_balance > 0 ? 'text-yellow' : 'text-green'}">${formatPaise(l.outstanding_balance)}</span>
+            <span class="subtext">Paid: ${formatPaise(l.paid_amount || 0)}</span>
+          </div>
+          <div class="card card-sm">
+            <span class="h-label">PRICING TIER & TERMS</span>
+            <span class="h-val text-blue">Tier ${tierVal}</span>
+            <span class="subtext">${l.free_days} free days | ${ratePct}</span>
+          </div>
+          <div class="card card-sm">
+            <span class="h-label">CURRENT STATE</span>
+            <span class="badge ${stateBadge}" style="display: inline-block; margin-top: 6px;">${l.state}</span>
+            <span class="subtext" style="display: block; margin-top: 4px;">Created: ${formatDateTime(l.created_at)}</span>
+          </div>
+        </div>
+
+        <!-- Associated Entities -->
+        <div class="card mt-2">
+          <h4>Associated Journey References</h4>
+          <div class="grid-2 mt-1">
+            <div>
+              <p><strong>Order ID:</strong> <code>${l.order_id}</code> <button class="btn btn-secondary btn-sm" onclick="closeModal('loan-details-modal'); inspectOrder('${l.order_id}')">Inspect</button></p>
+              <p><strong>Merchant ID:</strong> <code>${l.merchant_id}</code></p>
+              <p><strong>Customer ID:</strong> <code>${l.customer_id}</code> <button class="btn btn-secondary btn-sm" onclick="closeModal('loan-details-modal'); viewCustomerDetails('${l.customer_id}')">Profile</button></p>
+            </div>
+            <div>
+              <p><strong>Decision Outcome:</strong> <span class="badge ${dec.outcome === 'APPROVED' ? 'badge-green' : 'badge-red'}">${dec.outcome || 'N/A'}</span></p>
+              <p><strong>Scorecard Score:</strong> ${scoreVal}</p>
+              <p><strong>Decision Reasons:</strong> ${(dec.reasons && dec.reasons.length > 0) ? dec.reasons.join(', ') : 'None'}</p>
+            </div>
+          </div>
+        </div>
+
+        <!-- Installment Repayment Schedule -->
+        <div class="card mt-2">
+          <h4>Installment Amortization Schedule (lending_db.installments)</h4>
+          <table class="data-table mt-1">
+            <thead>
+              <tr>
+                <th>Seq #</th>
+                <th>Due Date</th>
+                <th>Principal Due</th>
+                <th>Interest Due</th>
+                <th>Late Fee</th>
+                <th>Paid Amount</th>
+                <th>Status</th>
+                <th>Grace Period Ends</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${insts.length === 0 ? '<tr><td colspan="8" style="text-align: center; color: var(--text-muted);">No installments generated yet</td></tr>' : insts.map(i => {
+                const seq = i.sequence_number || i.seq;
+                const status = i.state || i.status || "UNPAID";
+                const isPaid = status === "PAID";
+                const paidVal = i.paid_amount !== undefined ? i.paid_amount : (isPaid ? (i.principal_due + i.interest_due) : 0);
+                const lateVal = i.late_fee !== undefined ? i.late_fee : (i.late_fee_charged ? 10000 : 0);
+                return `
+                  <tr>
+                    <td><strong>#${seq}</strong></td>
+                    <td>${formatFullDate(i.due_date)}</td>
+                    <td>${formatPaise(i.principal_due)}</td>
+                    <td>${formatPaise(i.interest_due)}</td>
+                    <td class="${lateVal > 0 ? 'text-red' : ''}">${formatPaise(lateVal)}</td>
+                    <td class="text-green">${formatPaise(paidVal)}</td>
+                    <td><span class="badge ${isPaid ? 'badge-green' : (status === 'OVERDUE' ? 'badge-red' : 'badge-yellow')}">${status}</span></td>
+                    <td>${formatFullDate(i.grace_period_end || i.grace_ends)}</td>
+                  </tr>
+                `;
+              }).join('')}
+            </tbody>
+          </table>
+        </div>
+
+        <!-- Payment Transactions -->
+        <div class="card mt-2">
+          <h4>Payment Transactions (lending_db.payments)</h4>
+          <table class="data-table mt-1">
+            <thead>
+              <tr>
+                <th>Payment ID</th>
+                <th>Installment Seq</th>
+                <th>Amount Paid</th>
+                <th>Status</th>
+                <th>Timestamp</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${pmts.length === 0 ? '<tr><td colspan="5" style="text-align: center; color: var(--text-muted);">No payment attempts recorded</td></tr>' : pmts.map(p => `
+                <tr>
+                  <td><code>${p.payment_id || p.id}</code></td>
+                  <td>#${p.sequence_number || p.seq || (p.installment_id ? '#' + p.installment_id : '-')}</td>
+                  <td class="text-green"><strong>${formatPaise(p.amount_paid || p.amount)}</strong></td>
+                  <td><span class="badge ${(p.status === 'SUCCESS' || p.status === 'PAID') ? 'badge-green' : 'badge-red'}">${p.status || 'PAID'}</span></td>
+                  <td>${formatDateTime(p.created_at)}</td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+
+        <!-- Merchandise Returns -->
+        <div class="card mt-2">
+          <h4>Merchandise Returns & Clawbacks (lending_db.returns)</h4>
+          <table class="data-table mt-1">
+            <thead>
+              <tr>
+                <th>Return ID</th>
+                <th>Return Amount</th>
+                <th>Principal Reduced</th>
+                <th>Excess Refund</th>
+                <th>Timestamp</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${rets.length === 0 ? '<tr><td colspan="5" style="text-align: center; color: var(--text-muted);">No returns processed for this loan</td></tr>' : rets.map(r => `
+                <tr>
+                  <td><code>${r.return_id || r.id}</code></td>
+                  <td><strong>${formatPaise(r.return_amount || r.amount)}</strong></td>
+                  <td>${formatPaise(r.principal_reduced || 0)}</td>
+                  <td>${formatPaise(r.excess_refund || 0)}</td>
+                  <td>${formatDateTime(r.created_at)}</td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+
+        <!-- Double Entry Ledger Postings -->
+        <div class="card mt-2">
+          <h4>Double-Entry Postings (ledger_db.postings & entries)</h4>
+          <ul class="timeline-list mt-1">
+            ${posts.length === 0 ? '<li>No direct ledger postings recorded for this loan ID</li>' : posts.map(p => `<li><code>${p}</code></li>`).join('')}
+          </ul>
+        </div>
+
+        <!-- Timeline -->
+        <div class="card mt-2">
+          <h4>Lifecycle Timeline</h4>
+          <ul class="timeline-list mt-1">
+            ${timeline.length === 0 ? '<li>Loan created</li>' : timeline.map(t => `<li>${t}</li>`).join('')}
+          </ul>
+        </div>
+      `;
+    }
+  } catch (err) {
+    console.warn("Failed to load loan details:", err);
+    if (content) content.innerHTML = `<p class="text-red">Error loading loan: ${err.message}</p>`;
+  }
+}
+
+// ==========================================
+// 4. CUSTOMERS DIRECTORY (identity_db.customers)
+// ==========================================
+async function loadCustomers(page = 1) {
+  customersPage = page;
+  const search = document.getElementById("cust-search") ? document.getElementById("cust-search").value.trim() : "";
+  const tbody = document.getElementById("customers-table-body");
+  if (tbody) tbody.innerHTML = `<tr><td colspan="9" style="text-align: center; color: var(--text-muted);">Loading customers directory...</td></tr>`;
+
+  try {
+    const query = new URLSearchParams({
+      page: customersPage,
+      limit: 15,
+      search: search
+    });
+    const res = await fetch(`/api/customers?${query.toString()}`);
+    if (!res.ok) return;
+    const data = await res.json();
+    if (!tbody) return;
+
+    if (!data.customers || data.customers.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="9" style="text-align: center; color: var(--text-muted);">No customers found</td></tr>`;
+      updateCustomersPagination(0, customersPage, 15);
+      return;
+    }
+
+    tbody.innerHTML = data.customers.map(c => {
+      const custId = c.customer_id || c.id;
+      const exposureVal = c.active_exposure !== undefined ? c.active_exposure : (c.exposure || 0);
+
+      return `
+        <tr>
+          <td><code>${custId}</code></td>
+          <td>${c.mobile}</td>
+          <td><strong>${formatPaise(c.monthly_income)}</strong></td>
+          <td><span class="tag">${c.employment_type || "salaried"}</span></td>
+          <td>${formatFullDate(c.date_of_birth)}</td>
+          <td class="${exposureVal > 0 ? 'text-yellow' : 'text-green'}"><strong>${formatPaise(exposureVal)}</strong></td>
+          <td>${c.loans_count || 0}</td>
+          <td>${formatDateTime(c.created_at)}</td>
+          <td>
+            <button class="btn btn-secondary btn-sm" onclick="viewCustomerDetails('${custId}')">Profile</button>
+          </td>
+        </tr>
+      `;
+    }).join("");
+
+    updateCustomersPagination(data.total || 0, data.page || customersPage, data.limit || 15);
+  } catch (err) {
+    console.warn("Failed to load customers:", err);
+    if (tbody) tbody.innerHTML = `<tr><td colspan="9" style="text-align: center; color: var(--accent-red);">Error loading customers: ${err.message}</td></tr>`;
+  }
+}
+
+function updateCustomersPagination(total, page, limit) {
+  const maxPage = Math.max(1, Math.ceil(total / limit));
+  const ind = document.getElementById("cust-page-indicator");
+  if (ind) ind.textContent = `Page ${page} of ${maxPage} (${total} total)`;
+  const btnPrev = document.getElementById("btn-cust-prev");
+  if (btnPrev) btnPrev.disabled = (page <= 1);
+  const btnNext = document.getElementById("btn-cust-next");
+  if (btnNext) btnNext.disabled = (page >= maxPage);
+}
+
+function changeCustomersPage(delta) {
+  customersPage = Math.max(1, customersPage + delta);
+  loadCustomers(customersPage);
+}
+
+async function viewCustomerDetails(customerId) {
+  if (!customerId) return;
+  const title = document.getElementById("modal-customer-title");
+  const content = document.getElementById("modal-customer-content");
+  if (title) title.textContent = `Customer Profile: ${customerId}`;
+  if (content) content.innerHTML = `<p style="color: var(--text-muted); text-align: center; padding: 20px;">Loading customer exposure and history...</p>`;
+  openModal("customer-details-modal");
+
+  try {
+    const res = await fetch(`/api/customers/${encodeURIComponent(customerId)}`);
+    if (!res.ok) {
+      if (content) content.innerHTML = `<p class="text-red" style="padding: 20px;">Customer not found</p>`;
+      return;
+    }
+    const data = await res.json();
+    const c = data.customer || {};
+    const loans = data.loans || [];
+    const custId = c.customer_id || c.id || customerId;
+    const exposureVal = c.active_exposure !== undefined ? c.active_exposure : (c.exposure || 0);
+
+    if (content) {
+      content.innerHTML = `
+        <div class="grid-2">
+          <div>
+            <p><strong>Customer ID:</strong> <code>${custId}</code></p>
+            <p><strong>Mobile:</strong> ${c.mobile}</p>
+            <p><strong>Date of Birth:</strong> ${formatFullDate(c.date_of_birth)}</p>
+            <p><strong>Employment:</strong> <span class="tag">${c.employment_type || 'salaried'}</span></p>
+          </div>
+          <div>
+            <p><strong>Monthly Income:</strong> <span class="text-green font-mono">${formatPaise(c.monthly_income)}</span></p>
+            <p><strong>Calculated Exposure Cap:</strong> ${formatPaise(c.monthly_income * 0.4)}</p>
+            <p><strong>Active Exposure:</strong> <span class="text-yellow font-mono">${formatPaise(exposureVal)}</span></p>
+            <p><strong>Customer Created:</strong> ${formatDateTime(c.created_at)}</p>
+          </div>
+        </div>
+
+        <h4 class="mt-2">Customer Loans (${loans.length})</h4>
+        <table class="data-table mt-1">
+          <thead>
+            <tr>
+              <th>Loan ID</th>
+              <th>Order ID</th>
+              <th>Principal</th>
+              <th>Outstanding</th>
+              <th>State</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${loans.length === 0 ? '<tr><td colspan="6" style="text-align: center; color: var(--text-muted);">No loans for this customer</td></tr>' : loans.map(l => {
+              const lId = l.loan_id || l.id;
+              const outVal = l.outstanding_balance !== undefined ? l.outstanding_balance : 0;
+              return `
+                <tr>
+                  <td><code>#${lId}</code></td>
+                  <td><code>${l.order_id}</code></td>
+                  <td>${formatPaise(l.principal)}</td>
+                  <td class="${outVal > 0 ? 'text-yellow' : 'text-green'}">${formatPaise(outVal)}</td>
+                  <td><span class="badge ${l.state === 'ACTIVE_INTEREST_FREE' || l.state === 'CLOSED' ? 'badge-green' : 'badge-yellow'}">${l.state}</span></td>
+                  <td><button class="btn btn-secondary btn-sm" onclick="closeModal('customer-details-modal'); viewLoanDetails('${lId}')">Details</button></td>
+                </tr>
+              `;
+            }).join('')}
+          </tbody>
+        </table>
+      `;
+    }
+  } catch (err) {
+    if (content) content.innerHTML = `<p class="text-red">Error: ${err.message}</p>`;
+  }
+}
+
+// ==========================================
+// 5. MERCHANTS DIRECTORY (100–1,000 Shops)
+// ==========================================
+async function loadMerchants(page = 1) {
+  merchantsPage = page;
+  const search = document.getElementById("merch-search") ? document.getElementById("merch-search").value.trim() : "";
+  const tbody = document.getElementById("merchants-table-body");
+  if (tbody) tbody.innerHTML = `<tr><td colspan="12" style="text-align: center; color: var(--text-muted);">Loading merchant network...</td></tr>`;
+
+  try {
+    const query = new URLSearchParams({
+      page: merchantsPage,
+      limit: 15,
+      search: search
+    });
+    const res = await fetch(`/api/merchants?${query.toString()}`);
+    if (!res.ok) return;
+    const data = await res.json();
+    if (!tbody) return;
+
+    const list = data.merchants || data.shops || [];
+    if (list.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="12" style="text-align: center; color: var(--text-muted);">No merchants found</td></tr>`;
+      updateMerchantsPagination(0, merchantsPage, 15);
+      return;
+    }
+
+    tbody.innerHTML = list.map(m => `
       <tr>
         <td><code>${m.merchant_id}</code></td>
-        <td>${m.name}</td>
+        <td><strong>${m.name}</strong></td>
         <td><span class="tag">${m.category}</span></td>
-        <td>${m.orders}</td>
-        <td>${m.approvals}</td>
+        <td>★ ${m.rating ? Number(m.rating).toFixed(1) : "4.0"}</td>
+        <td>${m.orders || 0}</td>
+        <td>${m.approvals || 0}</td>
         <td>${formatPct(m.observed_accept)}</td>
         <td>${m.target_min_accept}% - ${m.target_max_accept}%</td>
         <td>${formatPaise(m.financed_amount)}</td>
-        <td class="text-green">${formatPaise(m.live_income)}</td>
-        <td><span class="badge badge-green">${m.state}</span></td>
+        <td class="text-green"><strong>${formatPaise(m.live_income)}</strong></td>
+        <td><span class="badge badge-green">${m.state || "ACTIVE"}</span></td>
+        <td>
+          <button class="btn btn-secondary btn-sm" onclick="viewMerchantDetails('${m.merchant_id}')">Details</button>
+        </td>
       </tr>
     `).join("");
 
-    const pageInd = document.getElementById("page-indicator");
-    if (pageInd) {
-      const maxPage = Math.max(1, Math.ceil((data.total || 0) / 15));
-      pageInd.textContent = `Page ${data.page} of ${maxPage} (${data.total} total)`;
-    }
+    updateMerchantsPagination(data.total || 0, data.page || merchantsPage, data.limit || 15);
   } catch (err) {
-    console.warn("Failed to load shops:", err);
+    console.warn("Failed to load merchants:", err);
+    if (tbody) tbody.innerHTML = `<tr><td colspan="12" style="text-align: center; color: var(--accent-red);">Error loading merchants: ${err.message}</td></tr>`;
   }
 }
 
-// Search debounce
-let searchDebounce;
-const searchInput = document.getElementById("shop-search");
-if (searchInput) {
-  searchInput.addEventListener("input", e => {
-    clearTimeout(searchDebounce);
-    searchDebounce = setTimeout(() => {
-      currentSearch = e.target.value.trim();
-      currentPage = 1;
-      loadShops();
-    }, 300);
-  });
+function updateMerchantsPagination(total, page, limit) {
+  const maxPage = Math.max(1, Math.ceil(total / limit));
+  const ind = document.getElementById("merch-page-indicator");
+  if (ind) ind.textContent = `Page ${page} of ${maxPage} (${total} total)`;
+  const btnPrev = document.getElementById("btn-merch-prev");
+  if (btnPrev) btnPrev.disabled = (page <= 1);
+  const btnNext = document.getElementById("btn-merch-next");
+  if (btnNext) btnNext.disabled = (page >= maxPage);
 }
 
-// Pagination buttons
-const btnPrev = document.getElementById("btn-prev-page");
-if (btnPrev) {
-  btnPrev.addEventListener("click", () => {
-    if (currentPage > 1) {
-      currentPage--;
-      loadShops();
-    }
-  });
-}
-const btnNext = document.getElementById("btn-next-page");
-if (btnNext) {
-  btnNext.addEventListener("click", () => {
-    currentPage++;
-    loadShops();
-  });
+function changeMerchantsPage(delta) {
+  merchantsPage = Math.max(1, merchantsPage + delta);
+  loadMerchants(merchantsPage);
 }
 
-// ==========================================
-// ORDER INSPECTOR
-// ==========================================
-async function inspectOrder(orderID) {
-  if (!orderID) return;
-  const orderInput = document.getElementById("inspector-order-id");
-  if (orderInput) orderInput.value = orderID;
-
-  // Switch to inspector tab
-  document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
-  document.querySelectorAll(".panel").forEach(p => p.classList.remove("active"));
-  const tabBtn = document.querySelector('[data-tab="tab-inspector"]');
-  if (tabBtn) tabBtn.classList.add("active");
-  const panel = document.getElementById("tab-inspector");
-  if (panel) panel.classList.add("active");
+async function viewMerchantDetails(merchantId) {
+  if (!merchantId) return;
+  const title = document.getElementById("modal-merchant-title");
+  const content = document.getElementById("modal-merchant-content");
+  if (title) title.textContent = `Merchant Details: ${merchantId}`;
+  if (content) content.innerHTML = `<p style="color: var(--text-muted); text-align: center; padding: 20px;">Loading merchant orders and live metrics...</p>`;
+  openModal("merchant-details-modal");
 
   try {
-    const res = await fetch(`/api/orders/${encodeURIComponent(orderID)}`);
-    const container = document.getElementById("inspector-results");
+    const res = await fetch(`/api/merchants/${encodeURIComponent(merchantId)}`);
     if (!res.ok) {
-      if (container) {
-        container.style.display = "block";
-        document.getElementById("insp-order-title").textContent = `Order "${orderID}" not found`;
-        document.getElementById("insp-merch").textContent = "-";
-        document.getElementById("insp-cust").textContent = "-";
-        document.getElementById("insp-amount").textContent = "-";
-        document.getElementById("insp-outcome").textContent = "NOT_FOUND";
-        document.getElementById("insp-score").textContent = "-";
-        document.getElementById("insp-loan-id").textContent = "-";
-        document.getElementById("insp-loan-state").textContent = "-";
-        document.getElementById("insp-status").textContent = "-";
-        document.getElementById("insp-timeline").innerHTML = "<li>No journey recorded yet for this order.</li>";
-        document.getElementById("insp-postings").innerHTML = "<li>No postings.</li>";
-      }
+      if (content) content.innerHTML = `<p class="text-red" style="padding: 20px;">Merchant not found</p>`;
       return;
     }
     const data = await res.json();
-    if (container) container.style.display = "block";
+    const m = data.merchant || {};
+    const orders = data.orders || [];
 
-    document.getElementById("insp-order-title").textContent = `Order Journey: ${data.order_id}`;
-    document.getElementById("insp-merch").textContent = data.merchant_id || "-";
-    document.getElementById("insp-cust").textContent = data.customer_id || "-";
-    document.getElementById("insp-amount").textContent = formatPaise(data.amount);
-    document.getElementById("insp-outcome").textContent = data.decision_outcome || "PENDING";
-    document.getElementById("insp-outcome").className = data.decision_outcome === "APPROVED" ? "badge badge-green" : "badge badge-red";
-    document.getElementById("insp-score").textContent = data.decision_score ? (data.decision_score / 100).toFixed(2) : "-";
-    document.getElementById("insp-loan-id").textContent = data.loan_id ? `#${data.loan_id}` : "-";
-    document.getElementById("insp-loan-state").textContent = data.loan_state || "-";
-    document.getElementById("insp-status").textContent = data.status || "-";
+    if (content) {
+      content.innerHTML = `
+        <div class="grid-2">
+          <div>
+            <p><strong>Merchant ID:</strong> <code>${m.merchant_id}</code></p>
+            <p><strong>Shop Name:</strong> ${m.name}</p>
+            <p><strong>Category:</strong> <span class="tag">${m.category}</span></p>
+            <p><strong>Rating:</strong> ★ ${m.rating ? Number(m.rating).toFixed(1) : '4.0'}</p>
+          </div>
+          <div>
+            <p><strong>Total Orders:</strong> ${m.orders || 0}</p>
+            <p><strong>Approvals:</strong> ${m.approvals || 0}</p>
+            <p><strong>Acceptance Rate:</strong> ${formatPct(m.observed_accept)} (Target: ${m.target_min_accept}%–${m.target_max_accept}%)</p>
+            <p><strong>Platform MDR Income (4%):</strong> <span class="text-green font-mono">${formatPaise(m.live_income)}</span></p>
+          </div>
+        </div>
 
-    const tUl = document.getElementById("insp-timeline");
-    if (tUl) {
-      tUl.innerHTML = (data.timeline || []).map(t => `<li>${t}</li>`).join("");
-    }
-    const pUl = document.getElementById("insp-postings");
-    if (pUl) {
-      pUl.innerHTML = (data.postings && data.postings.length > 0)
-        ? data.postings.map(p => `<li><code>${p}</code></li>`).join("")
-        : "<li>No ledger postings for this journey.</li>";
+        <h4 class="mt-2">Recent Merchant Orders (${orders.length})</h4>
+        <table class="data-table mt-1">
+          <thead>
+            <tr>
+              <th>Order ID</th>
+              <th>Customer</th>
+              <th>Amount</th>
+              <th>Status</th>
+              <th>Created</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${orders.length === 0 ? '<tr><td colspan="6" style="text-align: center; color: var(--text-muted);">No orders recorded for this merchant</td></tr>' : orders.map(o => `
+              <tr>
+                <td><code>${o.order_id}</code></td>
+                <td><code>${o.customer_id}</code></td>
+                <td>${formatPaise(o.amount)}</td>
+                <td><span class="badge ${(o.status === 'FUNDED' || o.status === 'ACCEPTED') ? 'badge-green' : 'badge-blue'}">${o.status}</span></td>
+                <td>${formatDateTime(o.created_at)}</td>
+                <td><button class="btn btn-secondary btn-sm" onclick="closeModal('merchant-details-modal'); inspectOrder('${o.order_id}')">Inspect</button></td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+      `;
     }
   } catch (err) {
-    console.warn("Order inspector error:", err);
+    if (content) content.innerHTML = `<p class="text-red">Error: ${err.message}</p>`;
   }
 }
 
-const btnInspect = document.getElementById("btn-inspect");
-const orderInput = document.getElementById("inspector-order-id");
-if (btnInspect && orderInput) {
-  btnInspect.addEventListener("click", () => inspectOrder(orderInput.value.trim()));
-}
+// ==========================================
+// 6. REPAYMENTS & RETURNS
+// ==========================================
+async function loadRepayments(page = 1) {
+  repaymentsPage = page;
+  const tbody = document.getElementById("repayments-table-body");
+  if (tbody) tbody.innerHTML = `<tr><td colspan="11" style="text-align: center; color: var(--text-muted);">Loading repayments...</td></tr>`;
 
-// ==========================================
-// VERIFIER REPORT
-// ==========================================
-async function loadVerifierReport() {
   try {
-    const res = await fetch("/api/verifier/latest");
+    const res = await fetch(`/api/repayments?page=${repaymentsPage}&limit=15`);
     if (!res.ok) return;
     const data = await res.json();
-    const pre = document.getElementById("verifier-output");
-    if (pre) {
-      pre.textContent = data.report || "No reports generated yet.";
+    if (!tbody) return;
+
+    const list = data.repayments || data.payments || [];
+    if (list.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="11" style="text-align: center; color: var(--text-muted);">No repayment records found</td></tr>`;
+      updateRepaymentsPagination(0, repaymentsPage, 15);
+      return;
     }
+
+    tbody.innerHTML = list.map(p => {
+      const pmtId = p.payment_id || p.id;
+      const amt = p.amount_paid !== undefined ? p.amount_paid : p.amount;
+      const seq = p.sequence_number || p.seq || 1;
+      const status = p.status || "PAID";
+
+      return `
+        <tr>
+          <td><code>${pmtId}</code></td>
+          <td><code>${p.installment_id || "-"}</code></td>
+          <td><a href="#" onclick="viewLoanDetails('${p.loan_id}'); return false;">#${p.loan_id}</a></td>
+          <td>#${seq}</td>
+          <td>${p.attempt_number || p.attempt || 1}</td>
+          <td class="text-green"><strong>${formatPaise(amt)}</strong></td>
+          <td>${formatFullDate(p.due_date)}</td>
+          <td>${formatPaise(p.principal_due || 0)}</td>
+          <td>${formatPaise(p.interest_due || 0)}</td>
+          <td><span class="badge ${status === 'PAID' || status === 'SUCCESS' ? 'badge-green' : 'badge-red'}">${status}</span></td>
+          <td>${formatDateTime(p.created_at)}</td>
+        </tr>
+      `;
+    }).join("");
+
+    updateRepaymentsPagination(data.total || 0, data.page || repaymentsPage, data.limit || 15);
   } catch (err) {
-    console.warn("Failed to load verifier report:", err);
+    if (tbody) tbody.innerHTML = `<tr><td colspan="11" style="text-align: center; color: var(--accent-red);">Error: ${err.message}</td></tr>`;
   }
 }
-const btnRefVer = document.getElementById("btn-refresh-verifier");
-if (btnRefVer) {
-  btnRefVer.addEventListener("click", loadVerifierReport);
+
+function updateRepaymentsPagination(total, page, limit) {
+  const maxPage = Math.max(1, Math.ceil(total / limit));
+  const ind = document.getElementById("repay-page-indicator");
+  if (ind) ind.textContent = `Page ${page} of ${maxPage} (${total} total)`;
+  const btnPrev = document.getElementById("btn-repay-prev");
+  if (btnPrev) btnPrev.disabled = (page <= 1);
+  const btnNext = document.getElementById("btn-repay-next");
+  if (btnNext) btnNext.disabled = (page >= maxPage);
+}
+
+function changeRepaymentsPage(delta) {
+  repaymentsPage = Math.max(1, repaymentsPage + delta);
+  loadRepayments(repaymentsPage);
+}
+
+async function loadReturns(page = 1) {
+  returnsPage = page;
+  const tbody = document.getElementById("returns-table-body");
+  if (tbody) tbody.innerHTML = `<tr><td colspan="9" style="text-align: center; color: var(--text-muted);">Loading returns...</td></tr>`;
+
+  try {
+    const res = await fetch(`/api/returns?page=${returnsPage}&limit=15`);
+    if (!res.ok) return;
+    const data = await res.json();
+    if (!tbody) return;
+
+    if (!data.returns || data.returns.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="9" style="text-align: center; color: var(--text-muted);">No merchandise returns recorded yet</td></tr>`;
+      updateReturnsPagination(0, returnsPage, 15);
+      return;
+    }
+
+    tbody.innerHTML = data.returns.map(r => `
+      <tr>
+        <td><code>${r.return_id || r.id}</code></td>
+        <td><a href="#" onclick="viewLoanDetails('${r.loan_id}'); return false;">#${r.loan_id}</a></td>
+        <td><code>${r.order_id}</code></td>
+        <td><code>${r.merchant_id}</code></td>
+        <td><code>${r.customer_id}</code></td>
+        <td class="text-blue"><strong>${formatPaise(r.return_amount || r.amount)}</strong></td>
+        <td>${formatPaise(r.principal_reduced || 0)}</td>
+        <td>${formatPaise(r.excess_refund || 0)}</td>
+        <td>${formatDateTime(r.created_at)}</td>
+      </tr>
+    `).join("");
+
+    updateReturnsPagination(data.total || 0, data.page || returnsPage, data.limit || 15);
+  } catch (err) {
+    if (tbody) tbody.innerHTML = `<tr><td colspan="9" style="text-align: center; color: var(--accent-red);">Error: ${err.message}</td></tr>`;
+  }
+}
+
+function updateReturnsPagination(total, page, limit) {
+  const maxPage = Math.max(1, Math.ceil(total / limit));
+  const ind = document.getElementById("return-page-indicator");
+  if (ind) ind.textContent = `Page ${page} of ${maxPage} (${total} total)`;
+  const btnPrev = document.getElementById("btn-return-prev");
+  if (btnPrev) btnPrev.disabled = (page <= 1);
+  const btnNext = document.getElementById("btn-return-next");
+  if (btnNext) btnNext.disabled = (page >= maxPage);
+}
+
+function changeReturnsPage(delta) {
+  returnsPage = Math.max(1, returnsPage + delta);
+  loadReturns(returnsPage);
 }
 
 // ==========================================
-// TEST RUNNER WORKFLOW (PHASE 13)
+// 7. DOUBLE-ENTRY LEDGER (ledger_db)
+// ==========================================
+async function loadLedgerAccounts() {
+  const tbody = document.getElementById("ledger-accounts-body");
+  if (tbody) tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; color: var(--text-muted);">Loading ledger accounts...</td></tr>`;
+
+  try {
+    const res = await fetch("/api/ledger/accounts");
+    if (!res.ok) return;
+    const data = await res.json();
+    if (!tbody) return;
+
+    if (!data.accounts || data.accounts.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; color: var(--text-muted);">No ledger accounts initialized yet</td></tr>`;
+      return;
+    }
+
+    tbody.innerHTML = data.accounts.map(a => `
+      <tr>
+        <td><strong>${a.account_type}</strong></td>
+        <td>${a.owners_count || a.distinct_owners || 1}</td>
+        <td>${formatPaise(a.total_debit)}</td>
+        <td>${formatPaise(a.total_credit)}</td>
+        <td class="${a.net_balance >= 0 ? 'text-green' : 'text-yellow'}"><strong>${formatPaise(a.net_balance)}</strong></td>
+      </tr>
+    `).join("");
+  } catch (err) {
+    if (tbody) tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; color: var(--accent-red);">Error: ${err.message}</td></tr>`;
+  }
+}
+
+async function loadLedgerPostings(page = 1) {
+  postingsPage = page;
+  const tbody = document.getElementById("ledger-postings-body");
+  if (tbody) tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; color: var(--text-muted);">Loading ledger postings...</td></tr>`;
+
+  try {
+    const res = await fetch(`/api/ledger/postings?page=${postingsPage}&limit=15`);
+    if (!res.ok) return;
+    const data = await res.json();
+    if (!tbody) return;
+
+    if (!data.postings || data.postings.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; color: var(--text-muted);">No postings recorded</td></tr>`;
+      updatePostingsPagination(0, postingsPage, 15);
+      return;
+    }
+
+    tbody.innerHTML = data.postings.map(p => {
+      const entriesHtml = (p.entries || []).map(e => {
+        if (e.debit > 0) {
+          return `
+            <div style="font-family: var(--font-mono); font-size: 11px;">
+              <span class="text-blue">DR</span> <code>${e.owner_id || e.account_id}</code> (${e.account_type}): <strong>${formatPaise(e.debit)}</strong>
+            </div>
+          `;
+        } else if (e.credit > 0) {
+          return `
+            <div style="font-family: var(--font-mono); font-size: 11px;">
+              <span class="text-green">CR</span> <code>${e.owner_id || e.account_id}</code> (${e.account_type}): <strong>${formatPaise(e.credit)}</strong>
+            </div>
+          `;
+        } else {
+          return `
+            <div style="font-family: var(--font-mono); font-size: 11px;">
+              ${e.direction === 'DEBIT' ? '<span class="text-blue">DR</span>' : '<span class="text-green">CR</span>'}
+              <code>${e.account_id || e.owner_id}</code> (${e.account_type}): <strong>${formatPaise(e.amount || 0)}</strong>
+            </div>
+          `;
+        }
+      }).join("");
+
+      return `
+        <tr>
+          <td><code>${p.posting_id || p.id}</code></td>
+          <td><code>${p.idempotency_key}</code></td>
+          <td>${p.description}</td>
+          <td>${formatDateTime(p.created_at)}</td>
+          <td>${entriesHtml}</td>
+        </tr>
+      `;
+    }).join("");
+
+    updatePostingsPagination(data.total || 0, data.page || postingsPage, data.limit || 15);
+  } catch (err) {
+    if (tbody) tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; color: var(--accent-red);">Error: ${err.message}</td></tr>`;
+  }
+}
+
+function updatePostingsPagination(total, page, limit) {
+  const maxPage = Math.max(1, Math.ceil(total / limit));
+  const ind = document.getElementById("postings-page-indicator");
+  if (ind) ind.textContent = `Page ${page} of ${maxPage} (${total} total)`;
+  const btnPrev = document.getElementById("btn-postings-prev");
+  if (btnPrev) btnPrev.disabled = (page <= 1);
+  const btnNext = document.getElementById("btn-postings-next");
+  if (btnNext) btnNext.disabled = (page >= maxPage);
+}
+
+function changeLedgerPostingsPage(delta) {
+  postingsPage = Math.max(1, postingsPage + delta);
+  loadLedgerPostings(postingsPage);
+}
+
+// ==========================================
+// 8. DIAGNOSTICS & SYSTEM HEALTH
+// ==========================================
+async function loadDiagnostics() {
+  const servGrid = document.getElementById("diag-services-grid");
+  const dbTbody = document.getElementById("diag-db-tbody");
+
+  try {
+    const res = await fetch("/api/diagnostics");
+    if (!res.ok) return;
+    const data = await res.json();
+
+    // Render microservices
+    if (servGrid && data.services) {
+      const names = Object.keys(data.services).sort();
+      servGrid.innerHTML = names.map(n => {
+        const s = data.services[n];
+        const isUp = s.status === "UP";
+        return `
+          <div class="card card-sm">
+            <div class="card-header">
+              <h4>${s.name}</h4>
+              <span class="badge ${isUp ? 'badge-green' : 'badge-red'}">${s.status}</span>
+            </div>
+            <p><strong>Latency:</strong> ${s.latency_p50 || "1ms"}</p>
+            <p><strong>Error Rate:</strong> ${s.error_rate || "0.0%"}</p>
+            <span class="subtext">Checked: ${s.last_checked || "just now"}</span>
+          </div>
+        `;
+      }).join("");
+    }
+
+    // Render 5 DB Pools
+    if (dbTbody && data.databases) {
+      dbTbody.innerHTML = data.databases.map(db => {
+        const tot = db.total_conns || db.total_connections || 1;
+        const act = db.acquired_conns !== undefined ? db.acquired_conns : (db.active_connections || 0);
+        const idl = db.idle_conns !== undefined ? db.idle_conns : (db.idle_connections || 1);
+        const lat = db.latency_ms !== undefined ? db.latency_ms : (db.ping_latency_ms || 0);
+
+        return `
+          <tr>
+            <td><strong>${db.name}</strong></td>
+            <td><span class="badge ${db.status === 'CONNECTED' ? 'badge-green' : 'badge-red'}">${db.status}</span></td>
+            <td>${tot} / ${db.max_connections || 25}</td>
+            <td><span class="text-blue">${act}</span></td>
+            <td>${idl}</td>
+            <td>${lat}ms</td>
+          </tr>
+        `;
+      }).join("");
+    }
+
+    // Infrastructure queues
+    const outEl = document.getElementById("stat-diag-outbox");
+    if (outEl) {
+      const outTotal = data.outbox ? (data.outbox.total || 0) : (data.outbox_backlog || 0);
+      outEl.textContent = outTotal + " Events";
+    }
+
+    const kfEl = document.getElementById("stat-diag-kafka");
+    if (kfEl) kfEl.textContent = (data.kafka_lag || 0) + " Lag (" + (data.kafka_status || "Connected") + ")";
+
+    const rdEl = document.getElementById("stat-diag-redis");
+    if (rdEl) rdEl.textContent = data.redis_status || "Connected";
+
+    const clkEl = document.getElementById("stat-diag-clock");
+    if (clkEl) {
+      const speed = data.collector ? data.collector.speed : (data.clock_speed || 1);
+      const lag = data.collector ? data.collector.lag : (data.clock_lag_ms ? ((data.clock_lag_ms / 1000).toFixed(1) + "s") : "0s");
+      clkEl.textContent = `${speed}x (${lag} lag)`;
+    }
+  } catch (err) {
+    console.warn("Failed to load diagnostics:", err);
+  }
+}
+
+// ==========================================
+// 9. TEST RUNNER (Incremental Phase 13 Workflow)
 // ==========================================
 function clearConsole() {
   const terminal = document.getElementById("job-terminal-output");
@@ -580,7 +1363,7 @@ async function runWorkflowStep(step) {
   } else if (step === "300") {
     await startCustomLoadTest({ shops: 300, duration: 15, rate: 150, seed: 42, scenario: "constant" });
   } else if (step === "1000") {
-    alert("Phase 13 Safeguard: 1,000 Shops Benchmark is locked.\n\nPer Phase 13 specifications, you must first run and verify 100 shops and 300 shops, and obtain explicit user authorization before running the 1,000-shop test.");
+    await startCustomLoadTest({ shops: 1000, duration: 15, rate: 300, seed: 42, scenario: "constant" });
   }
 }
 
@@ -607,8 +1390,8 @@ async function startCustomLoadTest(overrideParams) {
   let seed = overrideParams ? overrideParams.seed : parseInt(document.getElementById("test-param-seed").value, 10);
   let scenario = overrideParams ? overrideParams.scenario : document.getElementById("test-param-scenario").value;
 
-  if (shops > 300) {
-    alert("Phase 13 Safeguard: Shops scale is limited to 300 until explicit user approval for 1,000 shops is granted.");
+  if (shops > 1000) {
+    alert("Scale is limited to 1,000 shops.");
     return;
   }
 
@@ -619,6 +1402,7 @@ async function startCustomLoadTest(overrideParams) {
     const res = await adminFetch("/api/jobs/loadtest", {
       shops,
       duration,
+      duration_sec: duration,
       rate,
       seed,
       scenario
@@ -702,13 +1486,10 @@ function monitorJob(jobId) {
           if (lat) lat.textContent = `${job.summary.latency_p50_ms || 0}ms / ${job.summary.latency_p95_ms || 0}ms / ${job.summary.latency_p99_ms || 0}ms`;
         }
 
-        // Post-run system sync
+        // Post-run refresh
         await fetch("/api/refresh", { method: "POST" });
         pollStats();
-        loadVerifierReport();
         loadJobHistory();
-        loadRecentOrders();
-        loadRecentLogs();
       }
     } catch (e) {
       console.warn("Job polling error:", e);
@@ -750,38 +1531,97 @@ async function loadJobHistory() {
 }
 
 // ==========================================
-// RECENT ACTIVITY & LOGS
+// 10. ORDER INSPECTOR
 // ==========================================
-async function loadRecentOrders() {
-  try {
-    const res = await fetch("/api/orders/recent?limit=15");
-    if (!res.ok) return;
-    const orders = await res.json();
-    const tbody = document.getElementById("recent-orders-tbody");
-    if (!tbody) return;
+async function inspectOrder(orderID) {
+  if (!orderID) return;
+  const orderInput = document.getElementById("inspector-order-id");
+  if (orderInput) orderInput.value = orderID;
 
-    if (!orders || orders.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="7" style="text-align: center; color: #888;">No orders recorded in lending_db yet</td></tr>`;
+  // Switch to inspector tab
+  document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
+  document.querySelectorAll(".panel").forEach(p => p.classList.remove("active"));
+  const tabBtn = document.querySelector('[data-tab="tab-inspector"]');
+  if (tabBtn) tabBtn.classList.add("active");
+  const panel = document.getElementById("tab-inspector");
+  if (panel) panel.classList.add("active");
+
+  try {
+    const res = await fetch(`/api/orders/${encodeURIComponent(orderID)}`);
+    const container = document.getElementById("inspector-results");
+    if (!res.ok) {
+      if (container) {
+        container.style.display = "block";
+        document.getElementById("insp-order-title").textContent = `Order "${orderID}" not found`;
+        document.getElementById("insp-merch").textContent = "-";
+        document.getElementById("insp-cust").textContent = "-";
+        document.getElementById("insp-amount").textContent = "-";
+        document.getElementById("insp-outcome").textContent = "NOT_FOUND";
+        document.getElementById("insp-score").textContent = "-";
+        document.getElementById("insp-loan-id").textContent = "-";
+        document.getElementById("insp-loan-state").textContent = "-";
+        document.getElementById("insp-status").textContent = "-";
+        document.getElementById("insp-timeline").innerHTML = "<li>No journey recorded yet for this order.</li>";
+        document.getElementById("insp-postings").innerHTML = "<li>No postings.</li>";
+      }
       return;
     }
+    const data = await res.json();
+    if (container) container.style.display = "block";
 
-    tbody.innerHTML = orders.map(o => {
-      const statusClass = (o.status === "FUNDED" || o.status === "ACCEPTED") ? "badge-green" : "badge-blue";
-      return `
-        <tr>
-          <td><code>${o.order_id}</code></td>
-          <td><code>${o.merchant_id}</code></td>
-          <td><code>${o.customer_id}</code></td>
-          <td>${formatPaise(o.amount)}</td>
-          <td><span class="badge ${statusClass}">${o.status}</span></td>
-          <td>${formatDateTime(o.created_at)}</td>
-          <td><button class="btn btn-secondary btn-sm" onclick="inspectOrder('${o.order_id}')">Inspect</button></td>
-        </tr>
-      `;
-    }).join("");
+    document.getElementById("insp-order-title").textContent = `Order Journey: ${data.order_id}`;
+    document.getElementById("insp-merch").textContent = data.merchant_id || "-";
+    document.getElementById("insp-cust").textContent = data.customer_id || "-";
+    document.getElementById("insp-amount").textContent = formatPaise(data.amount);
+    document.getElementById("insp-outcome").textContent = data.decision_outcome || "PENDING";
+    document.getElementById("insp-outcome").className = data.decision_outcome === "APPROVED" ? "badge badge-green" : "badge badge-red";
+    document.getElementById("insp-score").textContent = formatScore(data.decision_score);
+    
+    const loanSpan = document.getElementById("insp-loan-id");
+    if (loanSpan) {
+      loanSpan.innerHTML = data.loan_id ? `<a href="#" onclick="viewLoanDetails('${data.loan_id}'); return false;">#${data.loan_id}</a>` : "-";
+    }
+    document.getElementById("insp-loan-state").textContent = data.loan_state || "-";
+    document.getElementById("insp-status").textContent = data.status || "-";
+
+    const tUl = document.getElementById("insp-timeline");
+    if (tUl) {
+      tUl.innerHTML = (data.timeline || []).map(t => `<li>${t}</li>`).join("");
+    }
+    const pUl = document.getElementById("insp-postings");
+    if (pUl) {
+      pUl.innerHTML = (data.postings && data.postings.length > 0)
+        ? data.postings.map(p => `<li><code>${p}</code></li>`).join("")
+        : "<li>No ledger postings for this journey.</li>";
+    }
   } catch (err) {
-    console.warn("Failed to load recent orders:", err);
+    console.warn("Order inspector error:", err);
   }
+}
+
+// ==========================================
+// 11. CONTROLS & FAULT INJECTION (Phase 12)
+// ==========================================
+function renderControlLogs(logs) {
+  const tbody = document.getElementById("logs-tbody");
+  if (!tbody) return;
+  if (!logs || logs.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; color: #888;">No control actions logged yet</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = logs.slice().reverse().map(l => {
+    const isSuccess = l.status === "SUCCESS";
+    const statusClass = isSuccess ? "badge-green" : "badge-red";
+    return `
+      <tr>
+        <td><code>${l.timestamp ? new Date(l.timestamp).toLocaleTimeString() : "-"}</code></td>
+        <td><strong>${l.action}</strong></td>
+        <td><code>${l.target}</code></td>
+        <td><span class="badge ${statusClass}">${l.status}</span></td>
+        <td>${l.message || ""}</td>
+      </tr>
+    `;
+  }).join("");
 }
 
 async function loadRecentLogs() {
@@ -789,29 +1629,92 @@ async function loadRecentLogs() {
     const res = await fetch("/api/logs/recent?limit=25");
     if (!res.ok) return;
     const logs = await res.json();
-    const tbody = document.getElementById("recent-logs-tbody");
-    if (!tbody) return;
-
-    if (!logs || logs.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; color: #888;">No recent logs</td></tr>`;
-      return;
-    }
-
-    tbody.innerHTML = logs.map(l => {
-      const isSuccess = l.status === "SUCCESS";
-      const statusClass = isSuccess ? "badge-green" : "badge-red";
-      return `
-        <tr>
-          <td><code>${l.timestamp ? new Date(l.timestamp).toLocaleTimeString() : "-"}</code></td>
-          <td><code>${l.target}</code></td>
-          <td><strong>${l.action}</strong></td>
-          <td><span class="badge ${statusClass}">${l.status}</span></td>
-          <td>${l.message || ""}</td>
-        </tr>
-      `;
-    }).join("");
+    renderControlLogs(logs);
   } catch (err) {
-    console.warn("Failed to load recent logs:", err);
+    console.warn("Failed to load logs:", err);
+  }
+}
+
+async function controlShops(action, shops) {
+  try {
+    const res = await adminFetch("/api/controls/shops", { action, shops: shops || [] });
+    const data = await res.json();
+    if (!res.ok) {
+      alert("Shop Control Error: " + (data.error || res.statusText));
+    }
+    await fetch("/api/refresh", { method: "POST" });
+    pollStats();
+    loadRecentLogs();
+  } catch (err) {
+    alert("Error: " + err.message);
+  }
+}
+
+async function scaleShops() {
+  const input = document.getElementById("input-scale-shops");
+  const count = parseInt(input ? input.value : 100, 10);
+  if (isNaN(count) || count < 0) return;
+  try {
+    const res = await adminFetch("/api/controls/shops", { action: "scale", count });
+    const data = await res.json();
+    if (!res.ok) {
+      alert("Scale Error: " + (data.error || res.statusText));
+    }
+    await fetch("/api/refresh", { method: "POST" });
+    pollStats();
+    loadRecentLogs();
+  } catch (err) {
+    alert("Error: " + err.message);
+  }
+}
+
+async function toggleIntake(enabled) {
+  try {
+    const res = await adminFetch("/api/controls/intake", { enabled });
+    const data = await res.json();
+    if (!res.ok) {
+      alert("Intake Control Error: " + (data.error || res.statusText));
+    }
+    await fetch("/api/refresh", { method: "POST" });
+    pollStats();
+    loadRecentLogs();
+  } catch (err) {
+    alert("Error: " + err.message);
+  }
+}
+
+async function controlClock(action, speed, duration) {
+  try {
+    const payload = { action };
+    if (speed !== undefined) payload.speed = speed;
+    if (duration !== undefined) payload.duration = duration;
+    const res = await adminFetch("/api/controls/clock", payload);
+    const data = await res.json();
+    if (!res.ok) {
+      alert("Clock Control Error: " + (data.error || res.statusText));
+    }
+    await fetch("/api/refresh", { method: "POST" });
+    pollStats();
+    loadRecentLogs();
+  } catch (err) {
+    alert("Error: " + err.message);
+  }
+}
+
+async function injectFault(action, delayMs) {
+  try {
+    const payload = { action };
+    if (delayMs !== undefined) payload.delay_ms = delayMs;
+    const res = await adminFetch("/api/controls/fault", payload);
+    const data = await res.json();
+    if (!res.ok) {
+      alert("Fault Injection Error: " + (data.error || res.statusText));
+    }
+    await fetch("/api/refresh", { method: "POST" });
+    pollStats();
+    loadRecentLogs();
+  } catch (err) {
+    alert("Error: " + err.message);
   }
 }
 
@@ -835,7 +1738,7 @@ function connectStream() {
   if (ws) {
     ws.onopen = () => {
       if (wsDot) wsDot.className = "status-dot connected";
-      if (wsStatus) wsStatus.textContent = "WEBSOCKET LIVE";
+      if (wsStatus) wsStatus.textContent = "LIVE STREAM";
     };
 
     ws.onmessage = (event) => {
@@ -886,122 +1789,13 @@ function connectSSE() {
   }
 }
 
-async function pollStats() {
-  try {
-    const res = await fetch("/api/stats");
-    if (res.ok) {
-      const data = await res.json();
-      updateUI(data);
-    }
-  } catch (e) {}
-}
-
 // ==========================================
-// CONTROLS & FAULT INJECTION (PHASE 12)
+// INITIAL BOOTSTRAP
 // ==========================================
-function renderControlLogs(logs) {
-  const tbody = document.getElementById("logs-tbody");
-  if (!tbody) return;
-  if (!logs || logs.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; color: #888;">No control actions logged yet</td></tr>`;
-    return;
-  }
-  tbody.innerHTML = logs.slice().reverse().map(l => {
-    const isSuccess = l.status === "SUCCESS";
-    const statusClass = isSuccess ? "badge-green" : "badge-red";
-    return `
-      <tr>
-        <td><code>${l.timestamp ? new Date(l.timestamp).toLocaleTimeString() : "-"}</code></td>
-        <td><strong>${l.action}</strong></td>
-        <td><code>${l.target}</code></td>
-        <td><span class="badge ${statusClass}">${l.status}</span></td>
-        <td>${l.message || ""}</td>
-      </tr>
-    `;
-  }).join("");
-}
-
-async function controlShops(action, shops) {
-  try {
-    const res = await adminFetch("/api/controls/shops", { action, shops: shops || [] });
-    const data = await res.json();
-    if (!res.ok) {
-      alert("Shop Control Error: " + (data.error || res.statusText));
-    }
-    pollStats();
-  } catch (err) {
-    alert("Error: " + err.message);
-  }
-}
-
-async function scaleShops() {
-  const input = document.getElementById("input-scale-shops");
-  const count = parseInt(input ? input.value : 100, 10);
-  if (isNaN(count) || count < 0) return;
-  try {
-    const res = await adminFetch("/api/controls/shops", { action: "scale", count });
-    const data = await res.json();
-    if (!res.ok) {
-      alert("Scale Error: " + (data.error || res.statusText));
-    }
-    pollStats();
-  } catch (err) {
-    alert("Error: " + err.message);
-  }
-}
-
-async function toggleIntake(enabled) {
-  try {
-    const res = await adminFetch("/api/controls/intake", { enabled });
-    const data = await res.json();
-    if (!res.ok) {
-      alert("Intake Control Error: " + (data.error || res.statusText));
-    }
-    pollStats();
-  } catch (err) {
-    alert("Error: " + err.message);
-  }
-}
-
-async function controlClock(action, speed, duration) {
-  try {
-    const payload = { action };
-    if (speed !== undefined) payload.speed = speed;
-    if (duration !== undefined) payload.duration = duration;
-    const res = await adminFetch("/api/controls/clock", payload);
-    const data = await res.json();
-    if (!res.ok) {
-      alert("Clock Control Error: " + (data.error || res.statusText));
-    }
-    pollStats();
-  } catch (err) {
-    alert("Error: " + err.message);
-  }
-}
-
-async function injectFault(action, delayMs) {
-  try {
-    const payload = { action };
-    if (delayMs !== undefined) payload.delay_ms = delayMs;
-    const res = await adminFetch("/api/controls/fault", payload);
-    const data = await res.json();
-    if (!res.ok) {
-      alert("Fault Injection Error: " + (data.error || res.statusText));
-    }
-    pollStats();
-  } catch (err) {
-    alert("Error: " + err.message);
-  }
-}
-
-// Initial Boot
 window.addEventListener("DOMContentLoaded", () => {
   getAdminToken();
   testAuthToken();
   connectStream();
-  loadShops();
-  loadVerifierReport();
-  loadRecentOrders();
-  loadRecentLogs();
-  loadJobHistory();
+  pollStats();
+  loadOrders(1);
 });

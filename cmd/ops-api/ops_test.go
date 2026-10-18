@@ -513,6 +513,15 @@ func TestOpsServer_ControlEndpoints(t *testing.T) {
 			t.Fatalf("slow_bureau expected 200, got %d", sbRec.Code)
 		}
 
+		// Reset bureau (delay_ms: 0)
+		rbReq := httptest.NewRequest("POST", "/api/controls/fault", strings.NewReader(`{"action":"slow_bureau","delay_ms":0}`))
+		rbReq.Header.Set("X-Admin-Token", "secret-admin-token")
+		rbRec := httptest.NewRecorder()
+		mux.ServeHTTP(rbRec, rbReq)
+		if rbRec.Code != http.StatusOK {
+			t.Fatalf("reset bureau expected 200, got %d", rbRec.Code)
+		}
+
 		// Delay kafka
 		dkReq := httptest.NewRequest("POST", "/api/controls/fault", strings.NewReader(`{"action":"delay_kafka","delay_ms":3000}`))
 		dkReq.Header.Set("X-Admin-Token", "secret-admin-token")
@@ -520,6 +529,15 @@ func TestOpsServer_ControlEndpoints(t *testing.T) {
 		mux.ServeHTTP(dkRec, dkReq)
 		if dkRec.Code != http.StatusOK {
 			t.Fatalf("delay_kafka expected 200, got %d", dkRec.Code)
+		}
+
+		// Reset kafka (delay_ms: 0)
+		rkReq := httptest.NewRequest("POST", "/api/controls/fault", strings.NewReader(`{"action":"delay_kafka","delay_ms":0}`))
+		rkReq.Header.Set("X-Admin-Token", "secret-admin-token")
+		rkRec := httptest.NewRecorder()
+		mux.ServeHTTP(rkRec, rkReq)
+		if rkRec.Code != http.StatusOK {
+			t.Fatalf("reset kafka expected 200, got %d", rkRec.Code)
 		}
 	}
 
@@ -545,8 +563,20 @@ func TestOpsServer_ControlEndpoints(t *testing.T) {
 		if cpRec.Code != http.StatusOK {
 			t.Fatalf("pause clock expected 200, got %d", cpRec.Code)
 		}
-		if !state.ClockPaused {
-			t.Fatalf("expected clock paused to be true")
+		if !state.ClockPaused || state.ClockStatus != "PAUSED" {
+			t.Fatalf("expected clock paused to be true and status PAUSED, got paused=%v, status=%s", state.ClockPaused, state.ClockStatus)
+		}
+
+		// Resume clock
+		crReq := httptest.NewRequest("POST", "/api/controls/clock", strings.NewReader(`{"action":"resume"}`))
+		crReq.Header.Set("X-Admin-Token", "secret-admin-token")
+		crRec := httptest.NewRecorder()
+		mux.ServeHTTP(crRec, crReq)
+		if crRec.Code != http.StatusOK {
+			t.Fatalf("resume clock expected 200, got %d", crRec.Code)
+		}
+		if state.ClockPaused || state.ClockStatus != "RUNNING" {
+			t.Fatalf("expected clock resumed (paused=false, status=RUNNING), got paused=%v, status=%s", state.ClockPaused, state.ClockStatus)
 		}
 
 		// Advance clock
@@ -639,6 +669,73 @@ func TestOpsServer_NewEndpointsAndJobs(t *testing.T) {
 		mux.ServeHTTP(recJobs, reqJobs)
 		if recJobs.Code != http.StatusOK {
 			t.Fatalf("expected 200 for list jobs, got %d", recJobs.Code)
+		}
+	}
+}
+
+func TestOpsServer_DataExplorationEndpoints(t *testing.T) {
+	state := NewOpsState()
+	state.RecordApplication("ord_exp_1", "shp_alpha", "cust_exp_1", money.FromPaise(1000000))
+	state.RecordDecision("ord_exp_1", "cust_exp_1", "APPROVED", 1, 800, map[string]any{"rating": 5})
+	state.RecordLoanFunded(555, "ord_exp_1", "shp_alpha", "cust_exp_1", money.FromPaise(1000000), 1)
+
+	server := NewServer(state, t.TempDir(), t.TempDir())
+	server.SetAdminToken("admin_secret_token")
+	mux := server.Routes()
+
+	// 1. Browsing data requires NO token (read-only endpoints)
+	endpoints := []string{
+		"/api/orders",
+		"/api/loans",
+		"/api/customers",
+		"/api/shops",
+		"/api/merchants",
+		"/api/repayments",
+		"/api/returns",
+		"/api/ledger/postings",
+		"/api/ledger/accounts",
+		"/api/diagnostics",
+		"/api/orders/ord_exp_1",
+	}
+
+	for _, ep := range endpoints {
+		req := httptest.NewRequest("GET", ep, nil)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for %s, got %d (body: %s)", ep, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 2. Mutations REQUIRE token
+	mutations := []struct {
+		method string
+		url    string
+		body   string
+	}{
+		{"POST", "/api/controls/shops", `{"action":"pause_all"}`},
+		{"POST", "/api/controls/intake", `{"enabled":false}`},
+		{"POST", "/api/controls/fault", `{"action":"flush_redis"}`},
+		{"POST", "/api/controls/clock", `{"action":"pause"}`},
+		{"POST", "/api/jobs/verifier", `{}`},
+	}
+
+	for _, m := range mutations {
+		// Without token -> 401
+		req := httptest.NewRequest(m.method, m.url, strings.NewReader(m.body))
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 for unauthorized %s %s, got %d", m.method, m.url, rec.Code)
+		}
+
+		// With token -> Accepted or OK (not 401)
+		reqAuth := httptest.NewRequest(m.method, m.url, strings.NewReader(m.body))
+		reqAuth.Header.Set("X-Admin-Token", "admin_secret_token")
+		recAuth := httptest.NewRecorder()
+		mux.ServeHTTP(recAuth, reqAuth)
+		if recAuth.Code == http.StatusUnauthorized {
+			t.Fatalf("expected authorized status for %s %s, got 401", m.method, m.url)
 		}
 	}
 }
