@@ -29,6 +29,7 @@ type Client interface {
 	GetIdempotency(ctx context.Context, operation, key string) ([]byte, error)
 	SetIdempotency(ctx context.Context, operation, key string, data []byte, ttl time.Duration) error
 	Ping(ctx context.Context) error
+	FlushDB(ctx context.Context) error
 	Close() error
 }
 
@@ -72,6 +73,19 @@ func (m *MemClient) Ping(_ context.Context) error {
 }
 
 func (m *MemClient) Close() error {
+	return nil
+}
+
+func (m *MemClient) FlushDB(_ context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.isDown {
+		return ErrRedisDown
+	}
+	m.nonces = make(map[string]time.Time)
+	m.counts = make(map[string]int64)
+	m.cache = make(map[string]cacheItem)
+	m.idem = make(map[string]cacheItem)
 	return nil
 }
 
@@ -279,6 +293,11 @@ func (c *RESPClient) Ping(_ context.Context) error {
 
 func (c *RESPClient) Close() error {
 	return nil
+}
+
+func (c *RESPClient) FlushDB(_ context.Context) error {
+	_, err := c.execute("FLUSHDB")
+	return err
 }
 
 func (c *RESPClient) CheckAndSetNonce(_ context.Context, merchant, nonce string, ttl time.Duration) (bool, error) {

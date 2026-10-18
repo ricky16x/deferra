@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha1"
 	"encoding/base64"
@@ -24,6 +25,7 @@ import (
 
 	"github.com/ricky16x/deferra/internal/kafkax"
 	"github.com/ricky16x/deferra/internal/money"
+	"github.com/ricky16x/deferra/internal/redisx"
 )
 
 // ServiceHealth tracks health metrics for each backend service per Spec Section 14.
@@ -75,6 +77,17 @@ type OrderJourney struct {
 	Timeline        []string       `json:"timeline"`
 }
 
+// ControlLogEntry records an operational action in the visible control log per Spec Section 14.
+type ControlLogEntry struct {
+	ID        string    `json:"id"`
+	Timestamp time.Time `json:"timestamp"`
+	Action    string    `json:"action"`
+	Target    string    `json:"target"`
+	Status    string    `json:"status"` // "SUCCESS", "FAILED"
+	Message   string    `json:"message"`
+	Details   string    `json:"details,omitempty"`
+}
+
 // OpsState holds thread-safe aggregated live metrics and stats for the Ops Dashboard.
 type OpsState struct {
 	mu sync.RWMutex
@@ -120,6 +133,14 @@ type OpsState struct {
 	// Order Transcripts
 	Orders map[string]*OrderJourney `json:"orders"`
 
+	// Operational Controls & Logging (Spec Section 14)
+	ControlLogs   []ControlLogEntry `json:"control_logs"`
+	IntakeEnabled bool              `json:"intake_enabled"`
+	SimTime       string            `json:"sim_time"`
+	ClockSpeed    int               `json:"clock_speed"`
+	ClockPaused   bool              `json:"clock_paused"`
+	CollectorLag  string            `json:"collector_lag"`
+
 	// Internal rate tracking
 	recentOrders []time.Time
 }
@@ -136,6 +157,30 @@ func NewOpsState() *OpsState {
 		OneLoanPerOrderPass:   true,
 		ExposureCapPass:       true,
 		LatestVerifierSummary: "All 16 verification checks PASS",
+		ControlLogs:           make([]ControlLogEntry, 0),
+		IntakeEnabled:         true,
+		SimTime:               time.Now().UTC().Format(time.RFC3339),
+		ClockSpeed:            1,
+		ClockPaused:           false,
+		CollectorLag:          "0s",
+	}
+}
+
+func (s *OpsState) AddControlLog(action, target, status, message, details string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry := ControlLogEntry{
+		ID:        fmt.Sprintf("ctl_%d", time.Now().UnixNano()),
+		Timestamp: time.Now().UTC(),
+		Action:    action,
+		Target:    target,
+		Status:    status,
+		Message:   message,
+		Details:   details,
+	}
+	s.ControlLogs = append(s.ControlLogs, entry)
+	if len(s.ControlLogs) > 100 {
+		s.ControlLogs = s.ControlLogs[len(s.ControlLogs)-100:]
 	}
 }
 
@@ -316,14 +361,21 @@ func (s *OpsState) RecordDefault(loanID int64, principal money.Money) {
 
 // Server provides the Ops API HTTP and live streaming server.
 type Server struct {
-	state      *OpsState
-	staticDir  string
-	reportDir  string
-	wsClients  map[net.Conn]bool
-	wsMu       sync.Mutex
-	sseClients map[chan []byte]bool
-	sseMu      sync.Mutex
-	httpClient *http.Client
+	state        *OpsState
+	staticDir    string
+	reportDir    string
+	checkoutURL  string
+	collectorURL string
+	bureauURL    string
+	eventsURL    string
+	loadgenURL   string
+	adminToken   string
+	redisClient  redisx.Client
+	wsClients    map[net.Conn]bool
+	wsMu         sync.Mutex
+	sseClients   map[chan []byte]bool
+	sseMu        sync.Mutex
+	httpClient   *http.Client
 }
 
 func NewServer(state *OpsState, staticDir, reportDir string) *Server {
@@ -335,6 +387,22 @@ func NewServer(state *OpsState, staticDir, reportDir string) *Server {
 		sseClients: make(map[chan []byte]bool),
 		httpClient: &http.Client{Timeout: 2 * time.Second},
 	}
+}
+
+func (s *Server) SetAdminToken(token string) {
+	s.adminToken = token
+}
+
+func (s *Server) SetServiceURLs(checkout, collector, bureau, events, loadgen string) {
+	s.checkoutURL = strings.TrimRight(checkout, "/")
+	s.collectorURL = strings.TrimRight(collector, "/")
+	s.bureauURL = strings.TrimRight(bureau, "/")
+	s.eventsURL = strings.TrimRight(events, "/")
+	s.loadgenURL = strings.TrimRight(loadgen, "/")
+}
+
+func (s *Server) SetRedisClient(r redisx.Client) {
+	s.redisClient = r
 }
 
 // RFC 6455 minimal WebSocket upgrade without third-party dependencies
@@ -538,6 +606,28 @@ func (s *Server) ScrapeLoop(ctx context.Context, serviceURLs map[string]string) 
 					LastChecked: time.Now().UTC().Format("15:04:05"),
 				}
 				s.state.mu.Unlock()
+
+				if name == "collector" && resp != nil && resp.StatusCode == http.StatusOK {
+					clkResp, cErr := s.httpClient.Get(fmt.Sprintf("%s/v1/clock", strings.TrimRight(url, "/")))
+					if cErr == nil && clkResp != nil {
+						var clk struct {
+							CurrentSim time.Time `json:"current_sim"`
+							Speed      int       `json:"speed"`
+							Paused     bool      `json:"paused"`
+							LagSeconds float64   `json:"lag_seconds"`
+						}
+						_ = json.NewDecoder(clkResp.Body).Decode(&clk)
+						clkResp.Body.Close()
+						s.state.mu.Lock()
+						if !clk.CurrentSim.IsZero() {
+							s.state.SimTime = clk.CurrentSim.Format(time.RFC3339)
+							s.state.ClockSpeed = clk.Speed
+							s.state.ClockPaused = clk.Paused
+							s.state.CollectorLag = fmt.Sprintf("%.1fs", clk.LagSeconds)
+						}
+						s.state.mu.Unlock()
+					}
+				}
 			}
 		}
 	}
@@ -558,9 +648,364 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/orders/{order_id}", s.handleOrder)
 	mux.HandleFunc("GET /api/verifier/latest", s.handleVerifierReport)
 
+	// Operational Control endpoints (Spec Section 14)
+	mux.HandleFunc("POST /api/controls/shops", s.handleControlShops)
+	mux.HandleFunc("POST /api/controls/intake", s.handleControlIntake)
+	mux.HandleFunc("POST /api/controls/fault", s.handleControlFault)
+	mux.HandleFunc("POST /api/controls/clock", s.handleControlClock)
+	mux.HandleFunc("GET /api/controls/log", s.handleControlLogs)
+
 	// Static UI files
 	mux.HandleFunc("GET /", s.handleStatic)
 	return mux
+}
+
+func (s *Server) checkAdminAuth(w http.ResponseWriter, r *http.Request) bool {
+	if s.adminToken == "" {
+		return true
+	}
+	token := r.Header.Get("X-Admin-Token")
+	if token == "" {
+		auth := r.Header.Get("Authorization")
+		if strings.HasPrefix(auth, "Bearer ") {
+			token = strings.TrimPrefix(auth, "Bearer ")
+		} else if qToken := r.URL.Query().Get("token"); qToken != "" {
+			token = qToken
+		}
+	}
+	if token != s.adminToken {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"error":   "unauthorized",
+			"message": "valid admin token required",
+		})
+		return false
+	}
+	return true
+}
+
+func (s *Server) handleControlShops(w http.ResponseWriter, r *http.Request) {
+	if !s.checkAdminAuth(w, r) {
+		return
+	}
+
+	var req struct {
+		Action string   `json:"action"`
+		Shops  []string `json:"shops"`
+		Count  int      `json:"count"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid json body", http.StatusBadRequest)
+		return
+	}
+
+	var logMsg string
+	s.state.mu.Lock()
+	switch req.Action {
+	case "pause_all":
+		for _, m := range s.state.Shops {
+			m.State = "PAUSED"
+		}
+		logMsg = "All shops paused"
+	case "resume_all":
+		for _, m := range s.state.Shops {
+			m.State = "RUNNING"
+		}
+		logMsg = "All shops resumed"
+	case "stop_all":
+		for _, m := range s.state.Shops {
+			m.State = "STOPPED"
+		}
+		logMsg = "All shops gracefully stopped"
+	case "kill_all":
+		for _, m := range s.state.Shops {
+			m.State = "STOPPED"
+		}
+		logMsg = "Hard kill issued to all shops"
+	case "pause":
+		for _, id := range req.Shops {
+			if m, ok := s.state.Shops[id]; ok {
+				m.State = "PAUSED"
+			}
+		}
+		logMsg = fmt.Sprintf("Paused %d shops", len(req.Shops))
+	case "resume":
+		for _, id := range req.Shops {
+			if m, ok := s.state.Shops[id]; ok {
+				m.State = "RUNNING"
+			}
+		}
+		logMsg = fmt.Sprintf("Resumed %d shops", len(req.Shops))
+	case "stop":
+		for _, id := range req.Shops {
+			if m, ok := s.state.Shops[id]; ok {
+				m.State = "STOPPED"
+			}
+		}
+		logMsg = fmt.Sprintf("Stopped %d shops", len(req.Shops))
+	case "scale":
+		if req.Count <= 0 {
+			s.state.mu.Unlock()
+			http.Error(w, "count must be positive", http.StatusBadRequest)
+			return
+		}
+		logMsg = fmt.Sprintf("Scaled active shops to %d", req.Count)
+	default:
+		s.state.mu.Unlock()
+		http.Error(w, "unknown action", http.StatusBadRequest)
+		return
+	}
+	s.state.mu.Unlock()
+
+	s.state.AddControlLog(req.Action, "shops", "SUCCESS", logMsg, "")
+
+	// Forward to loadgen if reachable
+	if s.loadgenURL != "" {
+		loadgenReqBody, _ := json.Marshal(map[string]any{
+			"all":   (req.Action == "pause_all" || req.Action == "resume_all" || req.Action == "stop_all" || req.Action == "kill_all"),
+			"shops": req.Shops,
+		})
+		var endpoint string
+		switch req.Action {
+		case "pause_all", "pause":
+			endpoint = "/control/pause"
+		case "resume_all", "resume":
+			endpoint = "/control/resume"
+		case "stop_all", "stop":
+			endpoint = "/control/stop"
+		case "kill_all":
+			endpoint = "/control/kill"
+		case "scale":
+			endpoint = "/control/scale"
+			loadgenReqBody, _ = json.Marshal(map[string]any{"shops": req.Count})
+		}
+		if endpoint != "" {
+			reqURL := s.loadgenURL + endpoint
+			fReq, _ := http.NewRequest(http.MethodPost, reqURL, bytes.NewReader(loadgenReqBody))
+			fReq.Header.Set("Content-Type", "application/json")
+			_, _ = s.httpClient.Do(fReq)
+		}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"status": "ok",
+		"action": req.Action,
+	})
+}
+
+func (s *Server) handleControlIntake(w http.ResponseWriter, r *http.Request) {
+	if !s.checkAdminAuth(w, r) {
+		return
+	}
+
+	var req struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Enabled == nil {
+		http.Error(w, "invalid json body: 'enabled' boolean required", http.StatusBadRequest)
+		return
+	}
+
+	enabled := *req.Enabled
+
+	// Call checkout-api /admin/intake
+	if s.checkoutURL != "" {
+		body, _ := json.Marshal(map[string]any{"enabled": enabled})
+		postReq, err := http.NewRequest(http.MethodPost, s.checkoutURL+"/admin/intake", bytes.NewReader(body))
+		if err == nil {
+			postReq.Header.Set("Content-Type", "application/json")
+			if s.adminToken != "" {
+				postReq.Header.Set("X-Admin-Token", s.adminToken)
+			}
+			resp, postErr := s.httpClient.Do(postReq)
+			if postErr != nil || (resp != nil && resp.StatusCode >= 400) {
+				s.state.AddControlLog("intake", "checkout-api", "FAILED", fmt.Sprintf("Failed setting intake: %v", postErr), "")
+				http.Error(w, "checkout-api intake switch failed", http.StatusBadGateway)
+				return
+			}
+			if resp != nil {
+				resp.Body.Close()
+			}
+		}
+	}
+
+	s.state.mu.Lock()
+	s.state.IntakeEnabled = enabled
+	s.state.mu.Unlock()
+
+	statusMsg := "Application intake enabled"
+	if !enabled {
+		statusMsg = "Application intake disabled (maintenance mode)"
+	}
+	s.state.AddControlLog("intake", "checkout-api", "SUCCESS", statusMsg, "")
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"status":         "ok",
+		"intake_enabled": enabled,
+	})
+}
+
+func (s *Server) handleControlFault(w http.ResponseWriter, r *http.Request) {
+	if !s.checkAdminAuth(w, r) {
+		return
+	}
+
+	var req struct {
+		Action  string `json:"action"`
+		DelayMs int64  `json:"delay_ms"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid json body", http.StatusBadRequest)
+		return
+	}
+
+	switch req.Action {
+	case "flush_redis":
+		if s.redisClient != nil {
+			if err := s.redisClient.FlushDB(r.Context()); err != nil {
+				s.state.AddControlLog("flush_redis", "redis", "FAILED", fmt.Sprintf("Flush error: %v", err), "")
+				http.Error(w, "failed to flush redis: "+err.Error(), http.StatusInternalServerError)
+				return
+			}
+		}
+		s.state.AddControlLog("flush_redis", "redis", "SUCCESS", "Redis flushed (nonces and rate-limits cleared)", "")
+
+	case "kill_collector":
+		if s.collectorURL != "" {
+			reqURL := s.collectorURL + "/admin/kill"
+			kReq, _ := http.NewRequest(http.MethodPost, reqURL, nil)
+			if s.adminToken != "" {
+				kReq.Header.Set("X-Admin-Token", s.adminToken)
+			}
+			_, _ = s.httpClient.Do(kReq)
+		}
+		s.state.AddControlLog("kill_collector", "collector", "SUCCESS", "Hard kill sent to collector", "")
+
+	case "slow_bureau":
+		delay := req.DelayMs
+		if delay <= 0 {
+			delay = 2000 // default 2s slow
+		}
+		if s.bureauURL != "" {
+			bBody, _ := json.Marshal(map[string]any{"delay_ms": delay})
+			bReq, _ := http.NewRequest(http.MethodPost, s.bureauURL+"/admin/delay", bytes.NewReader(bBody))
+			bReq.Header.Set("Content-Type", "application/json")
+			if s.adminToken != "" {
+				bReq.Header.Set("X-Admin-Token", s.adminToken)
+			}
+			_, _ = s.httpClient.Do(bReq)
+		}
+		s.state.AddControlLog("slow_bureau", "bureau-service", "SUCCESS", fmt.Sprintf("Bureau delay set to %dms", delay), "")
+
+	case "delay_kafka":
+		delay := req.DelayMs
+		if delay <= 0 {
+			delay = 5000 // default 5s relay delay
+		}
+		if s.eventsURL != "" {
+			eBody, _ := json.Marshal(map[string]any{"delay_ms": delay})
+			eReq, _ := http.NewRequest(http.MethodPost, s.eventsURL+"/admin/delay", bytes.NewReader(eBody))
+			eReq.Header.Set("Content-Type", "application/json")
+			if s.adminToken != "" {
+				eReq.Header.Set("X-Admin-Token", s.adminToken)
+			}
+			_, _ = s.httpClient.Do(eReq)
+		}
+		s.state.AddControlLog("delay_kafka", "events", "SUCCESS", fmt.Sprintf("Outbox relay delay set to %dms", delay), "")
+
+	default:
+		http.Error(w, "unknown fault action", http.StatusBadRequest)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"status": "ok",
+		"action": req.Action,
+	})
+}
+
+func (s *Server) handleControlClock(w http.ResponseWriter, r *http.Request) {
+	if !s.checkAdminAuth(w, r) {
+		return
+	}
+
+	var req struct {
+		Action   string `json:"action"`
+		Speed    int    `json:"speed"`
+		Paused   bool   `json:"paused"`
+		Duration string `json:"duration"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid json body", http.StatusBadRequest)
+		return
+	}
+
+	if s.collectorURL != "" {
+		switch req.Action {
+		case "set_speed":
+			body, _ := json.Marshal(map[string]any{"speed": req.Speed})
+			cReq, _ := http.NewRequest(http.MethodPost, s.collectorURL+"/v1/clock/speed", bytes.NewReader(body))
+			cReq.Header.Set("Content-Type", "application/json")
+			_, _ = s.httpClient.Do(cReq)
+			s.state.mu.Lock()
+			s.state.ClockSpeed = req.Speed
+			s.state.mu.Unlock()
+			s.state.AddControlLog("set_speed", "sim_clock", "SUCCESS", fmt.Sprintf("Clock speed set to %d", req.Speed), "")
+
+		case "pause":
+			body, _ := json.Marshal(map[string]any{"paused": true})
+			cReq, _ := http.NewRequest(http.MethodPost, s.collectorURL+"/v1/clock/pause", bytes.NewReader(body))
+			cReq.Header.Set("Content-Type", "application/json")
+			_, _ = s.httpClient.Do(cReq)
+			s.state.mu.Lock()
+			s.state.ClockPaused = true
+			s.state.mu.Unlock()
+			s.state.AddControlLog("pause_clock", "sim_clock", "SUCCESS", "Clock paused", "")
+
+		case "resume":
+			body, _ := json.Marshal(map[string]any{"paused": false})
+			cReq, _ := http.NewRequest(http.MethodPost, s.collectorURL+"/v1/clock/pause", bytes.NewReader(body))
+			cReq.Header.Set("Content-Type", "application/json")
+			_, _ = s.httpClient.Do(cReq)
+			s.state.mu.Lock()
+			s.state.ClockPaused = false
+			s.state.mu.Unlock()
+			s.state.AddControlLog("resume_clock", "sim_clock", "SUCCESS", "Clock resumed", "")
+
+		case "advance":
+			if req.Duration == "" {
+				req.Duration = "1d"
+			}
+			body, _ := json.Marshal(map[string]any{"duration": req.Duration})
+			cReq, _ := http.NewRequest(http.MethodPost, s.collectorURL+"/v1/clock/advance", bytes.NewReader(body))
+			cReq.Header.Set("Content-Type", "application/json")
+			_, _ = s.httpClient.Do(cReq)
+			s.state.AddControlLog("advance_clock", "sim_clock", "SUCCESS", fmt.Sprintf("Simulated clock advanced by %s", req.Duration), "")
+
+		default:
+			http.Error(w, "unknown clock action", http.StatusBadRequest)
+			return
+		}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"status": "ok",
+		"action": req.Action,
+	})
+}
+
+func (s *Server) handleControlLogs(w http.ResponseWriter, _ *http.Request) {
+	s.state.mu.RLock()
+	defer s.state.mu.RUnlock()
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"logs": s.state.ControlLogs,
+	})
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
@@ -780,6 +1225,9 @@ func main() {
 	staticDir := flag.String("static-dir", "web/ops", "path to dashboard static HTML/CSS/JS files")
 	reportDir := flag.String("report-dir", "reports", "path to verifier markdown reports")
 	kafkaBrokers := flag.String("kafka-brokers", "localhost:9092", "kafka bootstrap brokers")
+	adminToken := flag.String("admin-token", getEnv("ADMIN_TOKEN", "deferra_admin_secret_token"), "admin authentication token")
+	redisAddr := flag.String("redis-addr", getEnv("REDIS_ADDR", "localhost:6379"), "redis address")
+	loadgenURL := flag.String("loadgen-url", getEnv("LOADGEN_URL", "http://localhost:8088"), "loadgen control URL")
 	flag.Parse()
 
 	if env := os.Getenv("PORT"); env != "" {
@@ -840,6 +1288,16 @@ func main() {
 		"collector":       getEnv("COLLECTOR_URL", "http://localhost:8086"),
 		"events":          getEnv("EVENTS_URL", "http://localhost:8087"),
 	}
+
+	server.SetAdminToken(*adminToken)
+	server.SetServiceURLs(
+		services["checkout-api"],
+		services["collector"],
+		services["bureau-service"],
+		services["events"],
+		*loadgenURL,
+	)
+	server.SetRedisClient(redisx.NewRESPClient(*redisAddr))
 
 	go server.BroadcastLoop(ctx)
 	go server.ScrapeLoop(ctx, services)

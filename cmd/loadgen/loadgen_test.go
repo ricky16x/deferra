@@ -160,3 +160,92 @@ func TestLoadgenE2E_MockServer(t *testing.T) {
 		t.Errorf("expected > 0 accepted offers, got 0")
 	}
 }
+
+func TestLoadgenController_ControlsAndScaling(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	metrics := &Metrics{}
+	client := &http.Client{Timeout: 1 * time.Second}
+	profiles := []CustomerProfile{{PAN: "ABCDE1234F", Mobile: "9876543210"}}
+	shops := []ShopSim{
+		{ID: "merch_0001", Secret: "sec1", MinAccept: 30, MaxAccept: 60},
+		{ID: "merch_0002", Secret: "sec2", MinAccept: 30, MaxAccept: 60},
+		{ID: "merch_0003", Secret: "sec3", MinAccept: 30, MaxAccept: 60},
+	}
+
+	cfg := LoadgenConfig{
+		Shops:    3,
+		Duration: 10 * time.Second,
+		Rate:     30,
+		Seed:     42,
+	}
+
+	ctrl := NewLoadgenController(ctx, cfg, metrics, client, profiles, profiles, shops, time.Now().Add(10*time.Second), 100*time.Millisecond)
+	ctrl.Start()
+	defer ctrl.Stop()
+
+	// Initial status check
+	st := ctrl.Status()
+	if st["total"] != 3 || st["running"] != 3 {
+		t.Fatalf("expected 3 running shops, got %+v", st)
+	}
+
+	// 1. Per-shop pause
+	ctrl.PauseShop("merch_0001")
+	st = ctrl.Status()
+	if st["paused"] != 1 || st["running"] != 2 {
+		t.Fatalf("expected 1 paused and 2 running, got %+v", st)
+	}
+
+	// 2. Per-shop resume
+	ctrl.ResumeShop("merch_0001")
+	st = ctrl.Status()
+	if st["running"] != 3 {
+		t.Fatalf("expected 3 running, got %+v", st)
+	}
+
+	// 3. Pause all
+	ctrl.PauseAll()
+	st = ctrl.Status()
+	if st["paused"] != 3 {
+		t.Fatalf("expected 3 paused, got %+v", st)
+	}
+
+	// 4. Resume all
+	ctrl.ResumeAll()
+	st = ctrl.Status()
+	if st["running"] != 3 {
+		t.Fatalf("expected 3 running, got %+v", st)
+	}
+
+	// 5. Scale up to 5 shops
+	ctrl.Scale(5)
+	st = ctrl.Status()
+	if st["total"] != 5 || st["running"] != 5 {
+		t.Fatalf("expected 5 running shops after scale-up, got %+v", st)
+	}
+
+	// 6. Scale down to 2 shops
+	ctrl.Scale(2)
+	st = ctrl.Status()
+	if st["total"] != 2 {
+		t.Fatalf("expected 2 shops after scale-down, got %+v", st)
+	}
+
+	// 7. Stop all gracefully
+	ctrl.StopAll()
+	st = ctrl.Status()
+	if st["stopped"] != 2 {
+		t.Fatalf("expected 2 stopped shops, got %+v", st)
+	}
+
+	// 8. Test HTTP Routes
+	mux := ctrl.Routes()
+	req := httptest.NewRequest("GET", "/control/status", nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /control/status expected 200, got %d", rec.Code)
+	}
+}

@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"math/rand"
 	"net/http"
+	"os"
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -635,7 +637,8 @@ func (s *PGStore) GetEnquiries(ctx context.Context, panHash string) ([]Enquiry, 
 
 // Handler serves HTTP endpoints for the bureau service.
 type Handler struct {
-	store Store
+	store   Store
+	delayMs atomic.Int64
 }
 
 // NewHandler creates an HTTP handler for bureau-service.
@@ -645,13 +648,48 @@ func NewHandler(store Store) http.Handler {
 
 	mux.HandleFunc("GET /v1/report", h.handleGetReport)
 	mux.HandleFunc("POST /v1/furnish", h.handleFurnish)
+	mux.HandleFunc("POST /admin/delay", h.handleAdminDelay)
 	mux.HandleFunc("GET /health", h.handleHealth)
 	mux.HandleFunc("GET /healthz", h.handleHealth)
 
 	return mux
 }
 
+func (h *Handler) handleAdminDelay(w http.ResponseWriter, r *http.Request) {
+	if adminToken := os.Getenv("ADMIN_TOKEN"); adminToken != "" {
+		token := r.Header.Get("X-Admin-Token")
+		if token == "" {
+			auth := r.Header.Get("Authorization")
+			if strings.HasPrefix(auth, "Bearer ") {
+				token = strings.TrimPrefix(auth, "Bearer ")
+			}
+		}
+		if token != adminToken {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized: valid admin token required"})
+			return
+		}
+	}
+
+	var req struct {
+		DelayMs int64 `json:"delay_ms"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json payload"})
+		return
+	}
+
+	h.delayMs.Store(req.DelayMs)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":   "ok",
+		"delay_ms": req.DelayMs,
+	})
+}
+
 func (h *Handler) handleGetReport(w http.ResponseWriter, r *http.Request) {
+	if d := h.delayMs.Load(); d > 0 {
+		time.Sleep(time.Duration(d) * time.Millisecond)
+	}
+
 	q := r.URL.Query()
 	panHash := q.Get("pan_hash")
 	consentToken := q.Get("consent_token")

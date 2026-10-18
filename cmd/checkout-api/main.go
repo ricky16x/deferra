@@ -222,6 +222,20 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAdminIntake(w http.ResponseWriter, r *http.Request) {
+	if adminToken := os.Getenv("ADMIN_TOKEN"); adminToken != "" {
+		token := r.Header.Get("X-Admin-Token")
+		if token == "" {
+			auth := r.Header.Get("Authorization")
+			if strings.HasPrefix(auth, "Bearer ") {
+				token = strings.TrimPrefix(auth, "Bearer ")
+			}
+		}
+		if token != adminToken {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized: valid admin token required"})
+			return
+		}
+	}
+
 	var body struct {
 		Enabled *bool `json:"enabled"`
 	}

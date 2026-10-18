@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/ricky16x/deferra/internal/money"
+	"github.com/ricky16x/deferra/internal/redisx"
 )
 
 func TestOpsState_Aggregations(t *testing.T) {
@@ -359,6 +360,221 @@ func TestOpsServer_WebSocketHandshake(t *testing.T) {
 	} else {
 		if rec.Header().Get("Sec-WebSocket-Accept") != expectedAccept {
 			t.Fatalf("expected accept %s, got %s", expectedAccept, rec.Header().Get("Sec-WebSocket-Accept"))
+		}
+	}
+}
+
+func TestOpsServer_ControlEndpoints(t *testing.T) {
+	tempDir := t.TempDir()
+	state := NewOpsState()
+	state.Shops["merch_1001"] = &MerchantStats{
+		MerchantID: "merch_1001",
+		State:      "RUNNING",
+	}
+
+	server := NewServer(state, tempDir, tempDir)
+	server.SetAdminToken("secret-admin-token")
+
+	memRedis := redisx.NewMemClient()
+	server.SetRedisClient(memRedis)
+
+	// Mock backend services
+	mockSvr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok"})
+	}))
+	defer mockSvr.Close()
+
+	server.SetServiceURLs(mockSvr.URL, mockSvr.URL, mockSvr.URL, mockSvr.URL, mockSvr.URL)
+	mux := server.Routes()
+
+	// 1. Admin Token Auth Check
+	{
+		// Without token -> 401
+		req := httptest.NewRequest("POST", "/api/controls/intake", strings.NewReader(`{"enabled": false}`))
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 without admin token, got %d", rec.Code)
+		}
+
+		// With invalid token -> 401
+		reqBad := httptest.NewRequest("POST", "/api/controls/intake", strings.NewReader(`{"enabled": false}`))
+		reqBad.Header.Set("X-Admin-Token", "wrong-token")
+		recBad := httptest.NewRecorder()
+		mux.ServeHTTP(recBad, reqBad)
+		if recBad.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 with wrong admin token, got %d", recBad.Code)
+		}
+	}
+
+	// 2. Intake Switch
+	{
+		body := `{"enabled": false}`
+		req := httptest.NewRequest("POST", "/api/controls/intake", strings.NewReader(body))
+		req.Header.Set("X-Admin-Token", "secret-admin-token")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /api/controls/intake expected 200, got %d", rec.Code)
+		}
+		if state.IntakeEnabled {
+			t.Fatalf("expected IntakeEnabled to be false")
+		}
+
+		// Re-enable
+		bodyOn := `{"enabled": true}`
+		reqOn := httptest.NewRequest("POST", "/api/controls/intake", strings.NewReader(bodyOn))
+		reqOn.Header.Set("X-Admin-Token", "secret-admin-token")
+		recOn := httptest.NewRecorder()
+		mux.ServeHTTP(recOn, reqOn)
+		if recOn.Code != http.StatusOK {
+			t.Fatalf("POST /api/controls/intake re-enable expected 200, got %d", recOn.Code)
+		}
+		if !state.IntakeEnabled {
+			t.Fatalf("expected IntakeEnabled to be true")
+		}
+	}
+
+	// 3. Shop Controls
+	{
+		// Pause all
+		pReq := httptest.NewRequest("POST", "/api/controls/shops", strings.NewReader(`{"action":"pause_all"}`))
+		pReq.Header.Set("X-Admin-Token", "secret-admin-token")
+		pRec := httptest.NewRecorder()
+		mux.ServeHTTP(pRec, pReq)
+		if pRec.Code != http.StatusOK {
+			t.Fatalf("pause_all expected 200, got %d", pRec.Code)
+		}
+		if state.Shops["merch_1001"].State != "PAUSED" {
+			t.Fatalf("expected shop to be PAUSED, got %s", state.Shops["merch_1001"].State)
+		}
+
+		// Resume all
+		rReq := httptest.NewRequest("POST", "/api/controls/shops", strings.NewReader(`{"action":"resume_all"}`))
+		rReq.Header.Set("X-Admin-Token", "secret-admin-token")
+		rRec := httptest.NewRecorder()
+		mux.ServeHTTP(rRec, rReq)
+		if rRec.Code != http.StatusOK {
+			t.Fatalf("resume_all expected 200, got %d", rRec.Code)
+		}
+		if state.Shops["merch_1001"].State != "RUNNING" {
+			t.Fatalf("expected shop to be RUNNING, got %s", state.Shops["merch_1001"].State)
+		}
+
+		// Per-shop pause
+		psReq := httptest.NewRequest("POST", "/api/controls/shops", strings.NewReader(`{"action":"pause","shops":["merch_1001"]}`))
+		psReq.Header.Set("X-Admin-Token", "secret-admin-token")
+		psRec := httptest.NewRecorder()
+		mux.ServeHTTP(psRec, psReq)
+		if psRec.Code != http.StatusOK {
+			t.Fatalf("per-shop pause expected 200, got %d", psRec.Code)
+		}
+		if state.Shops["merch_1001"].State != "PAUSED" {
+			t.Fatalf("expected shop to be PAUSED, got %s", state.Shops["merch_1001"].State)
+		}
+
+		// Scale
+		scReq := httptest.NewRequest("POST", "/api/controls/shops", strings.NewReader(`{"action":"scale","count":50}`))
+		scReq.Header.Set("X-Admin-Token", "secret-admin-token")
+		scRec := httptest.NewRecorder()
+		mux.ServeHTTP(scRec, scReq)
+		if scRec.Code != http.StatusOK {
+			t.Fatalf("scale expected 200, got %d", scRec.Code)
+		}
+	}
+
+	// 4. Fault Injection
+	{
+		// Flush redis
+		fReq := httptest.NewRequest("POST", "/api/controls/fault", strings.NewReader(`{"action":"flush_redis"}`))
+		fReq.Header.Set("X-Admin-Token", "secret-admin-token")
+		fRec := httptest.NewRecorder()
+		mux.ServeHTTP(fRec, fReq)
+		if fRec.Code != http.StatusOK {
+			t.Fatalf("flush_redis expected 200, got %d", fRec.Code)
+		}
+
+		// Kill collector
+		kcReq := httptest.NewRequest("POST", "/api/controls/fault", strings.NewReader(`{"action":"kill_collector"}`))
+		kcReq.Header.Set("X-Admin-Token", "secret-admin-token")
+		kcRec := httptest.NewRecorder()
+		mux.ServeHTTP(kcRec, kcReq)
+		if kcRec.Code != http.StatusOK {
+			t.Fatalf("kill_collector expected 200, got %d", kcRec.Code)
+		}
+
+		// Slow bureau
+		sbReq := httptest.NewRequest("POST", "/api/controls/fault", strings.NewReader(`{"action":"slow_bureau","delay_ms":1500}`))
+		sbReq.Header.Set("X-Admin-Token", "secret-admin-token")
+		sbRec := httptest.NewRecorder()
+		mux.ServeHTTP(sbRec, sbReq)
+		if sbRec.Code != http.StatusOK {
+			t.Fatalf("slow_bureau expected 200, got %d", sbRec.Code)
+		}
+
+		// Delay kafka
+		dkReq := httptest.NewRequest("POST", "/api/controls/fault", strings.NewReader(`{"action":"delay_kafka","delay_ms":3000}`))
+		dkReq.Header.Set("X-Admin-Token", "secret-admin-token")
+		dkRec := httptest.NewRecorder()
+		mux.ServeHTTP(dkRec, dkReq)
+		if dkRec.Code != http.StatusOK {
+			t.Fatalf("delay_kafka expected 200, got %d", dkRec.Code)
+		}
+	}
+
+	// 5. Simulated Clock Controls
+	{
+		// Set speed
+		csReq := httptest.NewRequest("POST", "/api/controls/clock", strings.NewReader(`{"action":"set_speed","speed":1440}`))
+		csReq.Header.Set("X-Admin-Token", "secret-admin-token")
+		csRec := httptest.NewRecorder()
+		mux.ServeHTTP(csRec, csReq)
+		if csRec.Code != http.StatusOK {
+			t.Fatalf("set_speed expected 200, got %d", csRec.Code)
+		}
+		if state.ClockSpeed != 1440 {
+			t.Fatalf("expected clock speed 1440, got %d", state.ClockSpeed)
+		}
+
+		// Pause clock
+		cpReq := httptest.NewRequest("POST", "/api/controls/clock", strings.NewReader(`{"action":"pause"}`))
+		cpReq.Header.Set("X-Admin-Token", "secret-admin-token")
+		cpRec := httptest.NewRecorder()
+		mux.ServeHTTP(cpRec, cpReq)
+		if cpRec.Code != http.StatusOK {
+			t.Fatalf("pause clock expected 200, got %d", cpRec.Code)
+		}
+		if !state.ClockPaused {
+			t.Fatalf("expected clock paused to be true")
+		}
+
+		// Advance clock
+		caReq := httptest.NewRequest("POST", "/api/controls/clock", strings.NewReader(`{"action":"advance","duration":"7d"}`))
+		caReq.Header.Set("X-Admin-Token", "secret-admin-token")
+		caRec := httptest.NewRecorder()
+		mux.ServeHTTP(caRec, caReq)
+		if caRec.Code != http.StatusOK {
+			t.Fatalf("advance clock expected 200, got %d", caRec.Code)
+		}
+	}
+
+	// 6. Visible Control Logs
+	{
+		logReq := httptest.NewRequest("GET", "/api/controls/log", nil)
+		logRec := httptest.NewRecorder()
+		mux.ServeHTTP(logRec, logReq)
+		if logRec.Code != http.StatusOK {
+			t.Fatalf("GET /api/controls/log expected 200, got %d", logRec.Code)
+		}
+		var logResp struct {
+			Logs []ControlLogEntry `json:"logs"`
+		}
+		if err := json.NewDecoder(logRec.Body).Decode(&logResp); err != nil {
+			t.Fatalf("failed decoding control logs: %v", err)
+		}
+		if len(logResp.Logs) < 10 {
+			t.Fatalf("expected at least 10 logged control entries, got %d", len(logResp.Logs))
 		}
 	}
 }

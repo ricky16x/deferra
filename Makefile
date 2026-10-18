@@ -92,6 +92,9 @@ RATE ?= 50
 verify: ## Run the verifier
 	go run ./cmd/verifier
 
+crashtest: ## Run crash recovery verification test (Phase 12)
+	@./scripts/crash_test.sh
+
 ## ---- Load testing and Operations ----
 
 loadtest: ## Run the load generator

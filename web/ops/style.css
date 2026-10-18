@@ -387,5 +387,51 @@ body {
 .text-blue { color: var(--accent-blue); }
 .text-purple { color: var(--accent-purple); }
 .text-red { color: var(--accent-red); }
+.text-yellow { color: var(--accent-orange); }
+.mt-1 { margin-top: 8px; }
 .mt-2 { margin-top: 16px; }
+
+.btn-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.btn {
+  padding: 6px 12px;
+  border-radius: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  border: 1px solid transparent;
+  transition: all 0.2s;
+  color: #fff;
+}
+
+.btn-primary { background: #238636; }
+.btn-primary:hover { background: #2ea043; }
+.btn-success { background: #1f6feb; }
+.btn-success:hover { background: #388bfd; }
+.btn-warning { background: #d29922; color: #000; }
+.btn-warning:hover { background: #e3b341; }
+.btn-danger { background: #da3633; }
+.btn-danger:hover { background: #f85149; }
+.btn-secondary { background: #30363d; border-color: #8b949e; }
+.btn-secondary:hover { background: #484f58; }
+
+.flex-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.badge-success {
+  background-color: rgba(46, 160, 67, 0.2);
+  color: var(--accent-green);
+}
+
+.badge-danger {
+  background-color: rgba(248, 81, 73, 0.2);
+  color: var(--accent-red);
+}
 

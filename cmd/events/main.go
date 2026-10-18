@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -150,6 +151,7 @@ type OutboxRelayer struct {
 	producer kafkax.Producer
 	interval time.Duration
 	name     string
+	delayMs  atomic.Int64
 }
 
 func NewOutboxRelayer(name string, store OutboxStore, producer kafkax.Producer, interval time.Duration) *OutboxRelayer {
@@ -161,6 +163,10 @@ func NewOutboxRelayer(name string, store OutboxStore, producer kafkax.Producer, 
 	}
 }
 
+func (r *OutboxRelayer) SetDelay(d time.Duration) {
+	r.delayMs.Store(d.Milliseconds())
+}
+
 func (r *OutboxRelayer) Run(ctx context.Context) error {
 	ticker := time.NewTicker(r.interval)
 	defer ticker.Stop()
@@ -170,6 +176,9 @@ func (r *OutboxRelayer) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
+			if d := r.delayMs.Load(); d > 0 {
+				time.Sleep(time.Duration(d) * time.Millisecond)
+			}
 			count, err := RelayBatch(ctx, r.store, r.producer, 50)
 			if err != nil {
 				slog.Warn("outbox relay error", "relayer", r.name, "error", err)
@@ -388,11 +397,12 @@ func main() {
 	}()
 
 	// Connect to decision_db if available
+	var decisionRelayer *OutboxRelayer
 	decisionPool, err := pgxx.NewPool(ctx, pgxx.Config{URL: decisionDBURL})
 	if err == nil {
 		defer decisionPool.Close()
 		decisionStore := NewPGOutboxStore(decisionPool)
-		decisionRelayer := NewOutboxRelayer("decision", decisionStore, producer, 100*time.Millisecond)
+		decisionRelayer = NewOutboxRelayer("decision", decisionStore, producer, 100*time.Millisecond)
 		go func() {
 			if err := decisionRelayer.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
 				slog.Error("decision outbox relayer stopped", "error", err)
@@ -436,6 +446,37 @@ func main() {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+	})
+	mux.HandleFunc("POST /admin/delay", func(w http.ResponseWriter, r *http.Request) {
+		if adminToken := os.Getenv("ADMIN_TOKEN"); adminToken != "" {
+			token := r.Header.Get("X-Admin-Token")
+			if token == "" {
+				auth := r.Header.Get("Authorization")
+				if strings.HasPrefix(auth, "Bearer ") {
+					token = strings.TrimPrefix(auth, "Bearer ")
+				}
+			}
+			if token != adminToken {
+				http.Error(w, "unauthorized: valid admin token required", http.StatusUnauthorized)
+				return
+			}
+		}
+
+		var req struct {
+			DelayMs int64 `json:"delay_ms"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid json body", http.StatusBadRequest)
+			return
+		}
+
+		lendingRelayer.SetDelay(time.Duration(req.DelayMs) * time.Millisecond)
+		if decisionRelayer != nil {
+			decisionRelayer.SetDelay(time.Duration(req.DelayMs) * time.Millisecond)
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "delay_ms": req.DelayMs})
 	})
 
 	server := &http.Server{

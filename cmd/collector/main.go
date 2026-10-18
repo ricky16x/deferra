@@ -252,6 +252,31 @@ func main() {
 		})
 	})
 
+	mux.HandleFunc("POST /admin/kill", func(w http.ResponseWriter, r *http.Request) {
+		if adminToken := os.Getenv("ADMIN_TOKEN"); adminToken != "" {
+			token := r.Header.Get("X-Admin-Token")
+			if token == "" {
+				auth := r.Header.Get("Authorization")
+				if strings.HasPrefix(auth, "Bearer ") {
+					token = strings.TrimPrefix(auth, "Bearer ")
+				}
+			}
+			if token != adminToken {
+				http.Error(w, "unauthorized: valid admin token required", http.StatusUnauthorized)
+				return
+			}
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"status": "killed", "service": "collector"})
+
+		go func() {
+			time.Sleep(100 * time.Millisecond)
+			slog.Warn("collector service received hard kill instruction")
+			os.Exit(1)
+		}()
+	})
+
 	// Background ticker for scheduled collections and free period ends
 	go func() {
 		ticker := time.NewTicker(1 * time.Second)

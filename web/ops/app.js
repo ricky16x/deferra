@@ -107,6 +107,33 @@ function updateUI(data) {
 
   // Health Services Grid
   renderServices(data.services || {});
+
+  // Intake status badge (Phase 12)
+  const intakeBadge = document.getElementById("intake-badge");
+  if (intakeBadge) {
+    if (data.intake_enabled === false) {
+      intakeBadge.textContent = "DISABLED (503)";
+      intakeBadge.className = "badge badge-red";
+    } else {
+      intakeBadge.textContent = "ACTIVE";
+      intakeBadge.className = "badge badge-green";
+    }
+  }
+
+  // Simulated clock (Phase 12)
+  const cTime = document.getElementById("clock-sim-time");
+  if (cTime && data.clock_sim_time) cTime.textContent = data.clock_sim_time;
+  const cSpeed = document.getElementById("clock-speed");
+  if (cSpeed && data.clock_speed !== undefined) cSpeed.textContent = data.clock_speed + "x";
+  const cLag = document.getElementById("clock-lag");
+  if (cLag && data.clock_lag_ms !== undefined) cLag.textContent = (data.clock_lag_ms / 1000).toFixed(1) + "s";
+  const cStatus = document.getElementById("clock-status");
+  if (cStatus && data.clock_status) cStatus.textContent = data.clock_status;
+
+  // Control Logs (Phase 12)
+  if (data.control_logs) {
+    renderControlLogs(data.control_logs);
+  }
 }
 
 function updateCorrectnessCard(id, pass) {
@@ -377,10 +404,134 @@ async function pollStats() {
   } catch (e) {}
 }
 
+// Operational Control Handlers & Audit Log (Phase 12)
+function renderControlLogs(logs) {
+  const tbody = document.getElementById("logs-tbody");
+  if (!tbody) return;
+  if (!logs || logs.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; color: #888;">No control actions logged yet</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = logs.slice().reverse().map(l => {
+    const isSuccess = l.status === "SUCCESS";
+    const statusClass = isSuccess ? "badge-green" : "badge-red";
+    return `
+      <tr>
+        <td><code>${l.timestamp ? new Date(l.timestamp).toLocaleTimeString() : "-"}</code></td>
+        <td><strong>${l.action}</strong></td>
+        <td><code>${l.target}</code></td>
+        <td><span class="badge ${statusClass}">${l.status}</span></td>
+        <td>${l.message || ""}</td>
+      </tr>
+    `;
+  }).join("");
+}
+
+async function adminFetch(url, body) {
+  let token = localStorage.getItem("deferra_admin_token") || "deferra-admin-token";
+  let res = await fetch(url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Admin-Token": token
+    },
+    body: JSON.stringify(body)
+  });
+  if (res.status === 401) {
+    const inputToken = prompt("Enter Admin Token for operational control authorization:");
+    if (inputToken) {
+      localStorage.setItem("deferra_admin_token", inputToken);
+      res = await fetch(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Admin-Token": inputToken
+        },
+        body: JSON.stringify(body)
+      });
+    }
+  }
+  return res;
+}
+
+async function controlShops(action, shops) {
+  try {
+    const res = await adminFetch("/api/controls/shops", { action, shops: shops || [] });
+    const data = await res.json();
+    if (!res.ok) {
+      alert("Shop Control Error: " + (data.error || res.statusText));
+    }
+    pollStats();
+  } catch (err) {
+    alert("Network error: " + err.message);
+  }
+}
+
+async function scaleShops() {
+  const input = document.getElementById("input-scale-shops");
+  const count = parseInt(input ? input.value : 100, 10);
+  if (isNaN(count) || count < 0) return;
+  try {
+    const res = await adminFetch("/api/controls/shops", { action: "scale", count });
+    const data = await res.json();
+    if (!res.ok) {
+      alert("Scale Error: " + (data.error || res.statusText));
+    }
+    pollStats();
+  } catch (err) {
+    alert("Network error: " + err.message);
+  }
+}
+
+async function toggleIntake(enabled) {
+  try {
+    const res = await adminFetch("/api/controls/intake", { enabled });
+    const data = await res.json();
+    if (!res.ok) {
+      alert("Intake Control Error: " + (data.error || res.statusText));
+    }
+    pollStats();
+  } catch (err) {
+    alert("Network error: " + err.message);
+  }
+}
+
+async function controlClock(action, speed, duration) {
+  try {
+    const payload = { action };
+    if (speed !== undefined) payload.speed = speed;
+    if (duration !== undefined) payload.duration = duration;
+    const res = await adminFetch("/api/controls/clock", payload);
+    const data = await res.json();
+    if (!res.ok) {
+      alert("Clock Control Error: " + (data.error || res.statusText));
+    }
+    pollStats();
+  } catch (err) {
+    alert("Network error: " + err.message);
+  }
+}
+
+async function injectFault(action, delayMs) {
+  try {
+    const payload = { action };
+    if (delayMs !== undefined) payload.delay_ms = delayMs;
+    const res = await adminFetch("/api/controls/fault", payload);
+    const data = await res.json();
+    if (!res.ok) {
+      alert("Fault Injection Error: " + (data.error || res.statusText));
+    }
+    pollStats();
+  } catch (err) {
+    alert("Network error: " + err.message);
+  }
+}
+
 // Initial Boot
 window.addEventListener("DOMContentLoaded", () => {
   connectStream();
   loadShops();
   loadVerifierReport();
 });
+
 
