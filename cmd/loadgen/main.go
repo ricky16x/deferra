@@ -830,12 +830,39 @@ func RunLoadTest(ctx context.Context, cfg LoadgenConfig) (*Metrics, error) {
 	if shopInterval < 10*time.Millisecond {
 		shopInterval = 10 * time.Millisecond
 	}
-
 	controller := NewLoadgenController(ctx, cfg, metrics, client, profiles, hotCustomers, shops, deadline, shopInterval)
 	controller.Start()
 	defer controller.Stop()
 
+	startTime := time.Now()
+	doneProg := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(1 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-doneProg:
+				return
+			case <-ticker.C:
+				elapsed := time.Since(startTime).Round(time.Millisecond)
+				submitted := metrics.OrdersSubmitted.Load()
+				approved := metrics.Approvals.Load()
+				accepted := metrics.AcceptedOffers.Load()
+				funded := metrics.LoansFunded.Load()
+				errs := metrics.Errors.Load()
+				secs := elapsed.Seconds()
+				rate := 0.0
+				if secs > 0 {
+					rate = float64(submitted) / secs
+				}
+				fmt.Printf("[loadgen] %s / %s | Orders: %d | Approved: %d | Accepted: %d | Funded: %d | Rate: %.1f req/s | Errors: %d\n",
+					elapsed.Round(time.Second), cfg.Duration, submitted, approved, accepted, funded, rate, errs)
+			}
+		}
+	}()
+
 	controller.Wait()
+	close(doneProg)
 	return metrics, nil
 }
 

@@ -279,6 +279,7 @@ services:
       - ./bin:/bin_tools:ro
       - ./reports:/reports:rw
       - ./data:/data:ro
+      - ./web/ops:/web/ops:ro
     ports:
       - "8080:8080"
     depends_on:

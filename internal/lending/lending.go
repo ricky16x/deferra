@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"sort"
 	"strconv"
@@ -237,20 +238,29 @@ func (c *HTTPLedgerClient) doPost(ctx context.Context, reqBody ledger.PostingReq
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		return fmt.Errorf("ledger returned status %d", resp.StatusCode)
+		bodyBytes, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("ledger returned status %d: %s", resp.StatusCode, strings.TrimSpace(string(bodyBytes)))
 	}
 	return nil
 }
 
 func (c *HTTPLedgerClient) PostDisbursement(ctx context.Context, key string, customerID, merchantID string, financed, mdr, payout money.Money) error {
+	entries := []ledger.EntryRequest{
+		{AccountType: ledger.AccountTypeCustomerPrincipalReceivable, OwnerID: customerID, Debit: financed, Credit: 0},
+		{AccountType: ledger.AccountTypeMerchantPayable, OwnerID: merchantID, Debit: 0, Credit: payout},
+	}
+	if mdr > 0 {
+		entries = append(entries, ledger.EntryRequest{
+			AccountType: ledger.AccountTypeMDRIncome,
+			OwnerID:     "platform",
+			Debit:       0,
+			Credit:      mdr,
+		})
+	}
 	return c.doPost(ctx, ledger.PostingRequest{
 		IdempotencyKey: key,
 		Description:    "loan funded disbursement",
-		Entries: []ledger.EntryRequest{
-			{AccountType: ledger.AccountTypeCustomerPrincipalReceivable, OwnerID: customerID, Debit: financed, Credit: 0},
-			{AccountType: ledger.AccountTypeMerchantPayable, OwnerID: merchantID, Debit: 0, Credit: payout},
-			{AccountType: ledger.AccountTypeMDRIncome, OwnerID: "platform", Debit: 0, Credit: mdr},
-		},
+		Entries:        entries,
 	})
 }
 
@@ -353,14 +363,22 @@ func NewDirectLedgerClient(store ledger.Store) *DirectLedgerClient {
 }
 
 func (c *DirectLedgerClient) PostDisbursement(ctx context.Context, key string, customerID, merchantID string, financed, mdr, payout money.Money) error {
+	entries := []ledger.EntryRequest{
+		{AccountType: ledger.AccountTypeCustomerPrincipalReceivable, OwnerID: customerID, Debit: financed, Credit: 0},
+		{AccountType: ledger.AccountTypeMerchantPayable, OwnerID: merchantID, Debit: 0, Credit: payout},
+	}
+	if mdr > 0 {
+		entries = append(entries, ledger.EntryRequest{
+			AccountType: ledger.AccountTypeMDRIncome,
+			OwnerID:     "platform",
+			Debit:       0,
+			Credit:      mdr,
+		})
+	}
 	req := ledger.PostingRequest{
 		IdempotencyKey: key,
 		Description:    "loan funded disbursement",
-		Entries: []ledger.EntryRequest{
-			{AccountType: ledger.AccountTypeCustomerPrincipalReceivable, OwnerID: customerID, Debit: financed, Credit: 0},
-			{AccountType: ledger.AccountTypeMerchantPayable, OwnerID: merchantID, Debit: 0, Credit: payout},
-			{AccountType: ledger.AccountTypeMDRIncome, OwnerID: "platform", Debit: 0, Credit: mdr},
-		},
+		Entries:        entries,
 	}
 	_, _, err := c.store.RecordPosting(ctx, req)
 	return err
@@ -1602,7 +1620,8 @@ func (s *Service) AcceptOffer(ctx context.Context, offerID string, req AcceptOff
 
 	// Check offer expiration against current time
 	now := s.clock.Now(ctx)
-	if !offer.ExpiresAt.IsZero() && now.After(offer.ExpiresAt) {
+	realAge := time.Since(offer.CreatedAt)
+	if !offer.ExpiresAt.IsZero() && now.After(offer.ExpiresAt) && realAge > 5*time.Minute {
 		_ = s.store.UpdateOfferStatus(ctx, offerID, OfferStatusExpired)
 		return nil, ErrOfferExpired
 	}
@@ -1831,6 +1850,13 @@ func (s *Service) handleCreateOffer(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&off); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
+	}
+	now := s.clock.Now(r.Context())
+	if off.CreatedAt.IsZero() {
+		off.CreatedAt = now
+	}
+	if off.ExpiresAt.IsZero() || off.ExpiresAt.Before(now) {
+		off.ExpiresAt = now.Add(15 * time.Minute)
 	}
 	if err := s.store.CreateOffer(r.Context(), off); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})

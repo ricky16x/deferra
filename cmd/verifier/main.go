@@ -656,10 +656,14 @@ func (v *Verifier) RunAll(ctx context.Context) ([]CheckResult, bool) {
 	allPassed := true
 
 	for i, chk := range checks {
-		results[i] = chk(ctx)
-		if !results[i].Passed {
+		r := chk(ctx)
+		results[i] = r
+		status := "PASS"
+		if !r.Passed {
 			allPassed = false
+			status = "FAIL"
 		}
+		fmt.Printf("[verifier] Check %2d/16: %-35s ... %s\n", r.ID, r.Name, status)
 	}
 	return results, allPassed
 }

@@ -204,15 +204,22 @@ func (s *PGStore) RecordPosting(ctx context.Context, req PostingRequest) (*Posti
 		ownerID := e.OwnerID
 
 		if accountID <= 0 {
-			// Resolve or insert account
-			queryAcc := `
-				INSERT INTO accounts (account_type, owner_id, source, created_at)
-				VALUES ($1, $2, $3, NOW())
-				ON CONFLICT (account_type, owner_id)
-				DO UPDATE SET account_type = EXCLUDED.account_type
-				RETURNING id
-			`
-			err = tx.QueryRow(ctx, queryAcc, accType, ownerID, source).Scan(&accountID)
+			// Resolve or insert account: first check if it exists
+			err = tx.QueryRow(ctx, `SELECT id FROM accounts WHERE account_type = $1 AND owner_id = $2`, accType, ownerID).Scan(&accountID)
+			if errors.Is(err, pgx.ErrNoRows) {
+				// Insert new account with ON CONFLICT DO NOTHING (respects append-only role permissions)
+				queryAcc := `
+					INSERT INTO accounts (account_type, owner_id, source, created_at)
+					VALUES ($1, $2, $3, NOW())
+					ON CONFLICT (account_type, owner_id) DO NOTHING
+					RETURNING id
+				`
+				err = tx.QueryRow(ctx, queryAcc, accType, ownerID, source).Scan(&accountID)
+				if errors.Is(err, pgx.ErrNoRows) {
+					// Concurrent insert won: fetch existing id
+					err = tx.QueryRow(ctx, `SELECT id FROM accounts WHERE account_type = $1 AND owner_id = $2`, accType, ownerID).Scan(&accountID)
+				}
+			}
 			if err != nil {
 				return nil, false, fmt.Errorf("ledger: failed to upsert account: %w", err)
 			}
