@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -111,14 +112,7 @@ func (m *Metrics) Percentiles() (p50, p95, p99 time.Duration) {
 	// Quick selection / sort slice copy
 	sorted := make([]time.Duration, n)
 	copy(sorted, m.Latencies)
-	// Simple bubble/insertion sort or slice sorting
-	for i := 0; i < n; i++ {
-		for j := i + 1; j < n; j++ {
-			if sorted[i] > sorted[j] {
-				sorted[i], sorted[j] = sorted[j], sorted[i]
-			}
-		}
-	}
+	slices.Sort(sorted)
 	p50 = sorted[n*50/100]
 	p95 = sorted[n*95/100]
 	p99 = sorted[n*99/100]

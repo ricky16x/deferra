@@ -578,3 +578,67 @@ func TestOpsServer_ControlEndpoints(t *testing.T) {
 		}
 	}
 }
+
+func TestOpsServer_NewEndpointsAndJobs(t *testing.T) {
+	state := NewOpsState()
+	server := NewServer(state, t.TempDir(), t.TempDir())
+	server.SetAdminToken("test-token-xyz")
+	mux := server.Routes()
+
+	// 1. Auth verify
+	{
+		// Unauthorized
+		req := httptest.NewRequest("POST", "/api/auth/verify", nil)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 Unauthorized, got %d", rec.Code)
+		}
+
+		// Authorized
+		reqAuth := httptest.NewRequest("POST", "/api/auth/verify", nil)
+		reqAuth.Header.Set("X-Admin-Token", "test-token-xyz")
+		recAuth := httptest.NewRecorder()
+		mux.ServeHTTP(recAuth, reqAuth)
+		if recAuth.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK, got %d", recAuth.Code)
+		}
+	}
+
+	// 2. Recent orders & logs
+	{
+		reqOrders := httptest.NewRequest("GET", "/api/orders/recent", nil)
+		recOrders := httptest.NewRecorder()
+		mux.ServeHTTP(recOrders, reqOrders)
+		if recOrders.Code != http.StatusOK {
+			t.Fatalf("expected 200 for recent orders, got %d", recOrders.Code)
+		}
+
+		reqLogs := httptest.NewRequest("GET", "/api/logs/recent", nil)
+		recLogs := httptest.NewRecorder()
+		mux.ServeHTTP(recLogs, reqLogs)
+		if recLogs.Code != http.StatusOK {
+			t.Fatalf("expected 200 for recent logs, got %d", recLogs.Code)
+		}
+	}
+
+	// 3. Manual refresh
+	{
+		reqRef := httptest.NewRequest("POST", "/api/refresh", nil)
+		recRef := httptest.NewRecorder()
+		mux.ServeHTTP(recRef, reqRef)
+		if recRef.Code != http.StatusOK {
+			t.Fatalf("expected 200 for refresh, got %d", recRef.Code)
+		}
+	}
+
+	// 4. Jobs endpoint listing
+	{
+		reqJobs := httptest.NewRequest("GET", "/api/jobs", nil)
+		recJobs := httptest.NewRecorder()
+		mux.ServeHTTP(recJobs, reqJobs)
+		if recJobs.Code != http.StatusOK {
+			t.Fatalf("expected 200 for list jobs, got %d", recJobs.Code)
+		}
+	}
+}

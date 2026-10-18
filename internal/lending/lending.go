@@ -1751,6 +1751,7 @@ func (s *Service) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", s.handleHealth)
 	mux.HandleFunc("POST /v1/merchants", s.handleCreateMerchant)
+	mux.HandleFunc("GET /v1/merchants/{id}", s.handleGetMerchant)
 	mux.HandleFunc("POST /v1/orders", s.handleCreateOrder)
 	mux.HandleFunc("GET /v1/orders/{order_id}", s.handleGetOrder)
 	mux.HandleFunc("POST /v1/offers", s.handleCreateOffer)
@@ -1778,6 +1779,24 @@ func (s *Service) handleCreateMerchant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, m)
+}
+
+func (s *Service) handleGetMerchant(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if id == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "merchant id is required"})
+		return
+	}
+	m, err := s.store.GetMerchant(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, ErrMerchantNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "merchant not found"})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, m)
 }
 
 func (s *Service) handleCreateOrder(w http.ResponseWriter, r *http.Request) {

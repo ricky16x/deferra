@@ -256,7 +256,7 @@ func GenerateReturningLoans(seed int64, count int, profiles []CustomerProfile, m
 		custID := fmt.Sprintf("cust_%s", prof.PANHash[:10])
 		orderID := fmt.Sprintf("ord_seed_%05d", i+1)
 		offerID := fmt.Sprintf("off_seed_%05d", i+1)
-		loanID := int64(100000 + i + 1)
+		loanID := int64(i + 1)
 
 		state := states[rng.Intn(len(states))]
 		// Overwrite state based on customer hidden behavior if subprime/defaults
@@ -747,51 +747,66 @@ func SeedDatabases(ctx context.Context, cfg DatabaseConfig, individuals []bureau
 	}
 
 	for _, b := range bundles {
-		_, _ = lendTx.Exec(ctx, `
+		if _, err := lendTx.Exec(ctx, `
 			INSERT INTO orders (order_id, merchant_id, customer_id, amount, status, source, created_at)
 			VALUES ($1, $2, $3, $4, $5, 'seed', $6)
 			ON CONFLICT (order_id) DO NOTHING
-		`, b.Order.OrderID, b.Order.MerchantID, b.Order.CustomerID, b.Order.Amount.Paise(), b.Order.Status, b.Order.CreatedAt)
+		`, b.Order.OrderID, b.Order.MerchantID, b.Order.CustomerID, b.Order.Amount.Paise(), b.Order.Status, b.Order.CreatedAt); err != nil {
+			return fmt.Errorf("insert order %s: %w", b.Order.OrderID, err)
+		}
 
-		_, _ = lendTx.Exec(ctx, `
-			INSERT INTO offers (id, order_id, decision_id, terms_json, status, source, created_at)
-			VALUES ($1, $2, $3, '{}', $4, 'seed', $5)
+		expiresAt := b.Offer.CreatedAt.Add(15 * time.Minute)
+		if _, err := lendTx.Exec(ctx, `
+			INSERT INTO offers (id, order_id, decision_id, terms_json, expires_at, status, source, created_at)
+			VALUES ($1, $2, $3, '{}', $4, $5, 'seed', $6)
 			ON CONFLICT (id) DO NOTHING
-		`, b.Offer.ID, b.Offer.OrderID, b.Offer.DecisionID, b.Offer.Status, b.Offer.CreatedAt)
+		`, b.Offer.ID, b.Offer.OrderID, b.Offer.DecisionID, expiresAt, b.Offer.Status, b.Offer.CreatedAt); err != nil {
+			return fmt.Errorf("insert offer %s: %w", b.Offer.ID, err)
+		}
 
 		var loanID int64
 		err := lendTx.QueryRow(ctx, `
-			INSERT INTO loans (order_id, customer_id, merchant_id, principal, down_payment, mdr, tier, free_days, free_end_date, annual_rate_bps, tenor_months, state, disbursed_at, source, created_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'seed', $14)
+			INSERT INTO loans (id, order_id, customer_id, merchant_id, principal, down_payment, mdr, tier, free_days, free_end_date, annual_rate_bps, tenor_months, state, disbursed_at, source, created_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 'seed', $15)
 			ON CONFLICT (order_id) DO UPDATE SET state = EXCLUDED.state
 			RETURNING id
-		`, b.Loan.OrderID, b.Loan.CustomerID, b.Loan.MerchantID, b.Loan.Principal.Paise(), b.Loan.DownPayment.Paise(), b.Loan.MDR.Paise(), b.Loan.Tier, b.Loan.FreeDays, b.Loan.FreeEndDate, b.Loan.AnnualRateBps, b.Loan.TenorMonths, b.Loan.State, b.Loan.DisbursedAt, b.Loan.CreatedAt).Scan(&loanID)
+		`, b.Loan.ID, b.Loan.OrderID, b.Loan.CustomerID, b.Loan.MerchantID, b.Loan.Principal.Paise(), b.Loan.DownPayment.Paise(), b.Loan.MDR.Paise(), b.Loan.Tier, b.Loan.FreeDays, b.Loan.FreeEndDate, b.Loan.AnnualRateBps, b.Loan.TenorMonths, b.Loan.State, b.Loan.DisbursedAt, b.Loan.CreatedAt).Scan(&loanID)
 		if err != nil {
 			return fmt.Errorf("insert loan %s: %w", b.Loan.OrderID, err)
 		}
 
-		_, _ = lendTx.Exec(ctx, `
+		if _, err := lendTx.Exec(ctx, `
 			INSERT INTO customer_exposure (customer_id, outstanding_principal, source)
 			VALUES ($1, $2, 'seed')
 			ON CONFLICT (customer_id) DO UPDATE SET outstanding_principal = EXCLUDED.outstanding_principal
-		`, b.Loan.CustomerID, b.Exposure.Paise())
+		`, b.Loan.CustomerID, b.Exposure.Paise()); err != nil {
+			return fmt.Errorf("insert exposure %s: %w", b.Loan.CustomerID, err)
+		}
 
 		for _, in := range b.Installments {
 			var instID int64
 			err := lendTx.QueryRow(ctx, `
-				INSERT INTO installments (loan_id, seq, due_date, principal_due, interest_due, status, late_fee_charged, source)
-				VALUES ($1, $2, $3, $4, $5, $6, $7, 'seed')
+				INSERT INTO installments (id, loan_id, seq, due_date, principal_due, interest_due, status, late_fee_charged, source)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'seed')
+				ON CONFLICT (loan_id, seq) DO UPDATE SET status = EXCLUDED.status
 				RETURNING id
-			`, loanID, in.Seq, in.DueDate, in.PrincipalDue.Paise(), in.InterestDue.Paise(), in.Status, in.LateFeeCharged).Scan(&instID)
-			if err == nil && in.Status == lending.InstallmentPaid {
-				_, _ = lendTx.Exec(ctx, `
+			`, in.ID, loanID, in.Seq, in.DueDate, in.PrincipalDue.Paise(), in.InterestDue.Paise(), in.Status, in.LateFeeCharged).Scan(&instID)
+			if err != nil {
+				return fmt.Errorf("insert installment for loan %d: %w", loanID, err)
+			}
+			if in.Status == lending.InstallmentPaid {
+				if _, err := lendTx.Exec(ctx, `
 					INSERT INTO payments (installment_id, attempt, amount, source, created_at)
 					VALUES ($1, 1, $2, 'seed', $3)
 					ON CONFLICT (installment_id, attempt) DO NOTHING
-				`, instID, in.PrincipalDue.Paise()+in.InterestDue.Paise(), in.DueDate)
+				`, instID, in.PrincipalDue.Paise()+in.InterestDue.Paise(), in.DueDate); err != nil {
+					return fmt.Errorf("insert payment for inst %d: %w", instID, err)
+				}
 			}
 		}
 	}
+	_, _ = lendTx.Exec(ctx, `SELECT setval(pg_get_serial_sequence('loans', 'id'), COALESCE((SELECT MAX(id) FROM loans), 1))`)
+	_, _ = lendTx.Exec(ctx, `SELECT setval(pg_get_serial_sequence('installments', 'id'), COALESCE((SELECT MAX(id) FROM installments), 1))`)
 	if err := lendTx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit lending_db: %w", err)
 	}

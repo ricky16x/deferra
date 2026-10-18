@@ -30,9 +30,13 @@
         <span class="h-val text-green" id="top-net-rev">₹0</span>
       </div>
     </div>
-    <div class="connection-status">
-      <span class="status-dot connected" id="ws-dot"></span>
-      <span id="ws-status">LIVE STREAM</span>
+    <div class="header-actions">
+      <button class="btn btn-secondary btn-sm" id="btn-manual-refresh" title="Pull fresh metrics from databases and services">↻ Refresh</button>
+      <button class="btn btn-secondary btn-sm" id="btn-auth-pill" title="Configure Operations Admin Token">🔑 <span id="auth-status-text">Auth Token</span></button>
+      <div class="connection-status">
+        <span class="status-dot connected" id="ws-dot"></span>
+        <span id="ws-status">LIVE STREAM</span>
+      </div>
     </div>
   </header>
 
@@ -41,6 +45,8 @@
     <button class="tab-btn" data-tab="tab-stats">Statistics</button>
     <button class="tab-btn" data-tab="tab-income">Income</button>
     <button class="tab-btn" data-tab="tab-correctness">Correctness</button>
+    <button class="tab-btn" data-tab="tab-testrunner">🚀 Test Runner</button>
+    <button class="tab-btn" data-tab="tab-activity">Activity & Logs</button>
     <button class="tab-btn" data-tab="tab-shops">Shops</button>
     <button class="tab-btn" data-tab="tab-inspector">Order Inspector</button>
     <button class="tab-btn" data-tab="tab-controls">Controls & Faults</button>
@@ -55,19 +61,29 @@
       </div>
       <div class="infra-summary">
         <div class="card">
-          <h3>PostgreSQL Pools</h3>
-          <p class="stat-highlight">5 / 5 Healthy</p>
+          <h3>PostgreSQL Connectivity</h3>
+          <p class="stat-highlight" id="stat-pg-pool">Connected</p>
           <span class="subtext">identity_db, decision_db, lending_db, ledger_db, bureau_db</span>
         </div>
         <div class="card">
           <h3>Redis Cache</h3>
-          <p class="stat-highlight text-green">100% Hit Rate</p>
-          <span class="subtext">Nonces, velocity limits, bureau cache</span>
+          <p class="stat-highlight text-green" id="stat-redis">Connected</p>
+          <span class="subtext">Nonces & Replay Protection</span>
         </div>
         <div class="card">
           <h3>Kafka Event Bus</h3>
-          <p class="stat-highlight text-blue">0 Lag</p>
-          <span class="subtext">loan.events, installment.events, decision.audit</span>
+          <p class="stat-highlight text-blue" id="stat-kafka">0 Lag</p>
+          <span class="subtext">Consumer Groups & Lag</span>
+        </div>
+        <div class="card">
+          <h3>Outbox Backlog</h3>
+          <p class="stat-highlight text-purple" id="stat-outbox">0 Events</p>
+          <span class="subtext">Unpublished lending_db events</span>
+        </div>
+        <div class="card">
+          <h3>Simulated Clock</h3>
+          <p class="stat-highlight text-yellow" id="stat-collector">1x (0s lag)</p>
+          <span class="subtext">Collector schedule & fast-forward</span>
         </div>
       </div>
     </section>
@@ -194,9 +210,224 @@
       <div class="card mt-2">
         <div class="card-header">
           <h3>Latest Verifier Report</h3>
-          <button class="btn btn-secondary" id="btn-refresh-verifier">Refresh Report</button>
+          <div class="btn-group">
+            <button class="btn btn-primary" id="btn-run-verifier" onclick="startVerifierJob()">⚡ Run Verifier Now</button>
+            <button class="btn btn-secondary" id="btn-refresh-verifier">Refresh Report</button>
+          </div>
         </div>
         <pre class="code-block" id="verifier-output">Loading verifier report...</pre>
+      </div>
+    </section>
+
+    <!-- PANEL: TEST RUNNER (Phase 13 Scale Testing Workflow) -->
+    <section id="tab-testrunner" class="panel">
+      <h2>Test Runner & Incremental Scale Workflow</h2>
+
+      <!-- Workflow Guide & Presets -->
+      <div class="card">
+        <h3>Phase 13 Guided Workflow Presets</h3>
+        <p class="subtext">Follow the step-by-step incremental scale testing workflow. Review results before advancing to higher shop tiers.</p>
+        <div class="preset-grid mt-2">
+          <div class="step-card">
+            <div class="step-badge">Step 1</div>
+            <h4>16-Point Verifier</h4>
+            <p class="subtext">Validate baseline financial invariants across all 5 databases.</p>
+            <button class="btn btn-primary mt-1" onclick="runWorkflowStep('verifier')">Run Verifier</button>
+          </div>
+          <div class="step-card">
+            <div class="step-badge">Step 2</div>
+            <h4>Smoke Test</h4>
+            <p class="subtext">5 shops, 2s duration, 10 req/s rate. Fast smoke check.</p>
+            <button class="btn btn-secondary mt-1" onclick="runWorkflowStep('smoke')">Run Smoke</button>
+          </div>
+          <div class="step-card">
+            <div class="step-badge">Step 3</div>
+            <h4>100 Shops: Constant</h4>
+            <p class="subtext">100 shops, 15s duration, 50 req/s total rate.</p>
+            <button class="btn btn-success mt-1" onclick="runWorkflowStep('100_const')">Run 100-Constant</button>
+          </div>
+          <div class="step-card">
+            <div class="step-badge">Step 4</div>
+            <h4>100 Shops: Increasing</h4>
+            <p class="subtext">100 shops, 15s duration, 100 req/s rate.</p>
+            <button class="btn btn-success mt-1" onclick="runWorkflowStep('100_incr')">Run 100-Increasing</button>
+          </div>
+          <div class="step-card">
+            <div class="step-badge">Step 5</div>
+            <h4>300 Shops Scale</h4>
+            <p class="subtext">300 shops, 15s duration, 150 req/s rate.</p>
+            <button class="btn btn-warning mt-1" onclick="runWorkflowStep('300')">Run 300 Shops</button>
+          </div>
+          <div class="step-card disabled">
+            <div class="step-badge">Step 6</div>
+            <h4>1,000 Shops Benchmark</h4>
+            <p class="subtext">Requires explicit human authorization after 300-shop review.</p>
+            <button class="btn btn-danger mt-1" id="btn-1000-shops" onclick="runWorkflowStep('1000')" disabled title="Explicit authorization required">1,000 Shops (Locked)</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Custom Parameters Form -->
+      <div class="card mt-2">
+        <div class="card-header">
+          <h3>Custom Test Parameters</h3>
+          <span class="subtext">Bounded safeguards for local 16GB laptop</span>
+        </div>
+        <div class="form-grid mt-1">
+          <div class="form-group">
+            <label>Shops (1–1000):</label>
+            <input type="number" id="test-param-shops" value="100" min="1" max="1000">
+          </div>
+          <div class="form-group">
+            <label>Duration Seconds (1–300):</label>
+            <input type="number" id="test-param-duration" value="15" min="1" max="300">
+          </div>
+          <div class="form-group">
+            <label>Target Rate (1–500 req/s):</label>
+            <input type="number" id="test-param-rate" value="50" min="1" max="500">
+          </div>
+          <div class="form-group">
+            <label>Random Seed:</label>
+            <input type="number" id="test-param-seed" value="42">
+          </div>
+          <div class="form-group">
+            <label>Scenario:</label>
+            <select id="test-param-scenario">
+              <option value="constant">Constant Total Rate</option>
+              <option value="increasing">Increasing Rate</option>
+            </select>
+          </div>
+        </div>
+        <div class="btn-group mt-2">
+          <button class="btn btn-primary" id="btn-start-custom-test" onclick="startCustomLoadTest()">🚀 Start Load Test Job</button>
+          <button class="btn btn-secondary" id="btn-start-verifier-job" onclick="startVerifierJob()">⚡ Run Verifier Job</button>
+          <button class="btn btn-danger" id="btn-cancel-job" onclick="cancelCurrentJob()" style="display: none;">⏹ Cancel Running Job</button>
+        </div>
+      </div>
+
+      <!-- Live Job Execution Monitor & Console -->
+      <div class="card mt-2" id="job-monitor-card">
+        <div class="card-header">
+          <div>
+            <h3>Live Test Execution Monitor</h3>
+            <span class="subtext" id="job-id-text">No active job</span>
+          </div>
+          <div class="flex-row">
+            <span class="badge" id="job-status-badge">IDLE</span>
+            <span class="font-mono" id="job-timer">00:00</span>
+          </div>
+        </div>
+
+        <!-- Summary Metrics Grid (shown after completed load test) -->
+        <div class="grid-cards mt-2" id="job-summary-grid" style="display: none;">
+          <div class="card card-sm">
+            <span class="h-label">ACTUAL THROUGHPUT</span>
+            <span class="h-val text-green" id="res-throughput">0 req/s</span>
+          </div>
+          <div class="card card-sm">
+            <span class="h-label">TOTAL ORDERS</span>
+            <span class="h-val" id="res-total-orders">0</span>
+          </div>
+          <div class="card card-sm">
+            <span class="h-label">NEEDS MORE INFO</span>
+            <span class="h-val text-yellow" id="res-nmi">0</span>
+          </div>
+          <div class="card card-sm">
+            <span class="h-label">OFFERS ACCEPTED</span>
+            <span class="h-val text-blue" id="res-accepted">0</span>
+          </div>
+          <div class="card card-sm">
+            <span class="h-label">ERRORS / TIMEOUTS</span>
+            <span class="h-val text-red" id="res-errors">0</span>
+          </div>
+          <div class="card card-sm">
+            <span class="h-label">LATENCY P50 / P95 / P99</span>
+            <span class="h-val" id="res-latencies">-- / -- / --</span>
+          </div>
+        </div>
+
+        <div class="mt-2">
+          <div class="console-header">
+            <span>Terminal Output Stream</span>
+            <button class="btn btn-secondary btn-sm" onclick="clearConsole()">Clear</button>
+          </div>
+          <pre class="terminal-window" id="job-terminal-output">Ready to execute tests. Click any workflow preset or custom run above.</pre>
+        </div>
+      </div>
+
+      <!-- Job History Table -->
+      <div class="card mt-2">
+        <h3>Recent Test Jobs</h3>
+        <table class="data-table mt-1">
+          <thead>
+            <tr>
+              <th>Job ID</th>
+              <th>Type</th>
+              <th>Status</th>
+              <th>Parameters</th>
+              <th>Started</th>
+              <th>Duration</th>
+            </tr>
+          </thead>
+          <tbody id="job-history-tbody">
+            <tr><td colspan="6" style="text-align: center; color: #888;">No test jobs executed yet in this session</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- PANEL: RECENT ACTIVITY & LOGS -->
+    <section id="tab-activity" class="panel">
+      <h2>Recent System Activity & Logs</h2>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h3>Recent Orders (lending_db)</h3>
+            <span class="subtext">Real transactions from database</span>
+          </div>
+          <button class="btn btn-secondary btn-sm" onclick="loadRecentOrders()">↻ Refresh Orders</button>
+        </div>
+        <table class="data-table mt-1">
+          <thead>
+            <tr>
+              <th>Order ID</th>
+              <th>Merchant</th>
+              <th>Customer</th>
+              <th>Amount</th>
+              <th>Status</th>
+              <th>Created At</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="recent-orders-tbody">
+            <tr><td colspan="7" style="text-align: center; color: #888;">Loading recent orders...</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="card mt-2">
+        <div class="card-header">
+          <div>
+            <h3>Live Service & Control Log Stream</h3>
+            <span class="subtext">Auditable operations actions and service events</span>
+          </div>
+          <button class="btn btn-secondary btn-sm" onclick="loadRecentLogs()">↻ Refresh Logs</button>
+        </div>
+        <table class="data-table mt-1">
+          <thead>
+            <tr>
+              <th>Time</th>
+              <th>Target</th>
+              <th>Action</th>
+              <th>Status</th>
+              <th>Message</th>
+            </tr>
+          </thead>
+          <tbody id="recent-logs-tbody">
+            <tr><td colspan="5" style="text-align: center; color: #888;">No recent logs</td></tr>
+          </tbody>
+        </table>
       </div>
     </section>
 
@@ -354,6 +585,34 @@
       </div>
     </section>
   </main>
+
+  <!-- AUTH MODAL -->
+  <div id="auth-modal" class="modal-backdrop" style="display: none;">
+    <div class="modal-content">
+      <div class="card-header">
+        <h3>Operations Admin Authentication</h3>
+        <button class="btn btn-secondary btn-sm" onclick="closeAuthModal()">✕</button>
+      </div>
+      <p class="subtext mt-1">Sensitive operations (running tests, shop controls, fault injection) require the Admin Token configured via <code>ADMIN_TOKEN</code>.</p>
+      
+      <div class="form-group mt-2">
+        <label for="input-admin-token">Admin Token:</label>
+        <div class="flex-row">
+          <input type="password" id="input-admin-token" placeholder="Enter ADMIN_TOKEN" style="flex: 1; padding: 8px; background: #111; color: #fff; border: 1px solid #444; border-radius: 4px;">
+          <button class="btn btn-secondary" id="btn-toggle-token" onclick="toggleTokenVisibility()">👁</button>
+        </div>
+        <span class="subtext mt-1">Default local token: <code>deferra_admin_secret_token</code></span>
+      </div>
+
+      <div class="mt-2" id="auth-modal-status" style="font-size: 13px;"></div>
+
+      <div class="btn-group mt-2">
+        <button class="btn btn-primary" onclick="saveAuthToken()">Save Token</button>
+        <button class="btn btn-secondary" onclick="testAuthToken()">Test Connection</button>
+        <button class="btn btn-secondary" onclick="closeAuthModal()">Close</button>
+      </div>
+    </div>
+  </div>
 
   <script src="app.js"></script>
 </body>

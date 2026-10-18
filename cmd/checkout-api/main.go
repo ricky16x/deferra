@@ -11,10 +11,12 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -176,6 +178,7 @@ type Server struct {
 	decisionURL   string
 	httpClient    *http.Client
 	intakeEnabled atomic.Bool
+	mu            sync.RWMutex
 	merchants     map[string]string // merchantID -> secret cache / mock
 }
 
@@ -198,11 +201,41 @@ func NewServer(
 }
 
 func (s *Server) SetMerchantSecret(merchantID, secret string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.merchants[merchantID] = secret
 }
 
-func (s *Server) getMerchantSecret(merchantID string) string {
-	return s.merchants[merchantID]
+func (s *Server) getMerchantSecret(ctx context.Context, merchantID string) string {
+	s.mu.RLock()
+	sec, ok := s.merchants[merchantID]
+	s.mu.RUnlock()
+	if ok && sec != "" {
+		return sec
+	}
+
+	if s.loanURL != "" {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.loanURL+"/v1/merchants/"+url.PathEscape(merchantID), nil)
+		if err == nil {
+			resp, err := s.httpClient.Do(req)
+			if err == nil {
+				defer resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					var m struct {
+						Secret string `json:"secret"`
+					}
+					if err := json.NewDecoder(resp.Body).Decode(&m); err == nil && m.Secret != "" {
+						s.mu.Lock()
+						s.merchants[merchantID] = m.Secret
+						s.mu.Unlock()
+						return m.Secret
+					}
+				}
+			}
+		}
+	}
+
+	return ""
 }
 
 func (s *Server) Routes() http.Handler {
@@ -278,7 +311,7 @@ func (s *Server) handleApplication(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Fetch merchant secret
-	secret := s.getMerchantSecret(merchantID)
+	secret := s.getMerchantSecret(r.Context(), merchantID)
 	if secret == "" {
 		// Secret lookup fallback: try default test secret if not set
 		secret = "test_secret_12345"

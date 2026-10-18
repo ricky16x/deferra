@@ -1,7 +1,11 @@
-// Deferra Ops Dashboard — Vanilla JS Frontend (Phase 11)
+// Deferra Ops Dashboard — Vanilla JS Frontend (Phase 11 & Phase 12 & Phase 13)
 
 let currentPage = 1;
 let currentSearch = "";
+let currentJobId = null;
+let jobPollInterval = null;
+let jobStartTime = null;
+let timerInterval = null;
 
 // Currency formatter for integer paise -> INR (₹)
 function formatPaise(paise) {
@@ -16,6 +20,17 @@ function formatPct(val) {
   return val.toFixed(1) + "%";
 }
 
+// Format date time
+function formatDateTime(isoStr) {
+  if (!isoStr) return "-";
+  try {
+    const d = new Date(isoStr);
+    return d.toLocaleTimeString() + " (" + d.toISOString().substring(11, 19) + "Z)";
+  } catch (e) {
+    return isoStr;
+  }
+}
+
 // Tab Switching
 document.querySelectorAll(".tab-btn").forEach(btn => {
   btn.addEventListener("click", () => {
@@ -25,10 +40,146 @@ document.querySelectorAll(".tab-btn").forEach(btn => {
     const target = btn.getAttribute("data-tab");
     const panel = document.getElementById(target);
     if (panel) panel.classList.add("active");
+
+    // Contextual refresh on tab switch
+    if (target === "tab-activity") {
+      loadRecentOrders();
+      loadRecentLogs();
+    } else if (target === "tab-testrunner") {
+      loadJobHistory();
+    } else if (target === "tab-shops") {
+      loadShops();
+    } else if (target === "tab-correctness") {
+      loadVerifierReport();
+    }
   });
 });
 
-// Update Top Metrics & Statistics
+// ==========================================
+// AUTHENTICATION MANAGEMENT
+// ==========================================
+const DEFAULT_ADMIN_TOKEN = "deferra_admin_secret_token";
+
+function getAdminToken() {
+  let token = localStorage.getItem("deferra_admin_token");
+  if (!token || token === "deferra-admin-token") {
+    token = DEFAULT_ADMIN_TOKEN;
+    localStorage.setItem("deferra_admin_token", token);
+  }
+  return token;
+}
+
+function updateAuthPillStatus(verified) {
+  const pillText = document.getElementById("auth-status-text");
+  if (!pillText) return;
+  if (verified) {
+    pillText.textContent = "Admin (Active)";
+  } else {
+    pillText.textContent = "Auth Token";
+  }
+}
+
+function openAuthModal() {
+  const modal = document.getElementById("auth-modal");
+  const input = document.getElementById("input-admin-token");
+  const statusDiv = document.getElementById("auth-modal-status");
+  if (input) input.value = getAdminToken();
+  if (statusDiv) statusDiv.innerHTML = "";
+  if (modal) modal.style.display = "flex";
+}
+
+function closeAuthModal() {
+  const modal = document.getElementById("auth-modal");
+  if (modal) modal.style.display = "none";
+}
+
+function toggleTokenVisibility() {
+  const input = document.getElementById("input-admin-token");
+  const btn = document.getElementById("btn-toggle-token");
+  if (!input) return;
+  if (input.type === "password") {
+    input.type = "text";
+    if (btn) btn.textContent = "🔒";
+  } else {
+    input.type = "password";
+    if (btn) btn.textContent = "👁";
+  }
+}
+
+async function saveAuthToken() {
+  const input = document.getElementById("input-admin-token");
+  const statusDiv = document.getElementById("auth-modal-status");
+  if (!input) return;
+  const token = input.value.trim();
+  if (!token) {
+    if (statusDiv) statusDiv.innerHTML = '<span class="text-red">Token cannot be empty</span>';
+    return;
+  }
+  localStorage.setItem("deferra_admin_token", token);
+  await testAuthToken();
+}
+
+async function testAuthToken() {
+  const input = document.getElementById("input-admin-token");
+  const statusDiv = document.getElementById("auth-modal-status");
+  const token = input ? input.value.trim() : getAdminToken();
+  if (statusDiv) statusDiv.innerHTML = '<span class="text-blue">Verifying token with Ops API...</span>';
+
+  try {
+    const res = await fetch("/api/auth/verify", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Admin-Token": token
+      }
+    });
+    if (res.ok) {
+      if (statusDiv) statusDiv.innerHTML = '<span class="text-green">✓ Valid Admin Token! Successfully authenticated.</span>';
+      updateAuthPillStatus(true);
+    } else {
+      if (statusDiv) statusDiv.innerHTML = '<span class="text-red">✗ Authentication failed (HTTP ' + res.status + '). Verify token matches ADMIN_TOKEN.</span>';
+      updateAuthPillStatus(false);
+    }
+  } catch (err) {
+    if (statusDiv) statusDiv.innerHTML = '<span class="text-red">Network error: ' + err.message + '</span>';
+  }
+}
+
+const authPill = document.getElementById("btn-auth-pill");
+if (authPill) {
+  authPill.addEventListener("click", openAuthModal);
+}
+
+// Authenticated fetch wrapper
+async function adminFetch(url, body, method = "POST") {
+  const token = getAdminToken();
+  let opts = {
+    method: method,
+    headers: {
+      "Content-Type": "application/json",
+      "X-Admin-Token": token
+    }
+  };
+  if (body !== undefined && body !== null) {
+    opts.body = JSON.stringify(body);
+  }
+
+  let res = await fetch(url, opts);
+  if (res.status === 401) {
+    updateAuthPillStatus(false);
+    openAuthModal();
+    const statusDiv = document.getElementById("auth-modal-status");
+    if (statusDiv) statusDiv.innerHTML = '<span class="text-red">Operation requires valid Admin Token. Please enter or update token.</span>';
+    throw new Error("HTTP 401 Unauthorized: Invalid Admin Token");
+  } else if (res.ok) {
+    updateAuthPillStatus(true);
+  }
+  return res;
+}
+
+// ==========================================
+// METRICS & DASHBOARD UI UPDATES
+// ==========================================
 function updateUI(data) {
   if (!data) return;
 
@@ -108,6 +259,22 @@ function updateUI(data) {
   // Health Services Grid
   renderServices(data.services || {});
 
+  // Infra Summary cards
+  const pgStat = document.getElementById("stat-pg-pool");
+  if (pgStat) pgStat.textContent = data.postgres_status || "Connected";
+
+  const redisStat = document.getElementById("stat-redis");
+  if (redisStat) redisStat.textContent = data.redis_status || "Connected";
+
+  const kafkaStat = document.getElementById("stat-kafka");
+  if (kafkaStat) kafkaStat.textContent = (data.kafka_lag || 0) + " Lag (" + (data.kafka_status || "Connected") + ")";
+
+  const outboxStat = document.getElementById("stat-outbox");
+  if (outboxStat) outboxStat.textContent = (data.outbox_backlog || 0) + " Events";
+
+  const clockStat = document.getElementById("stat-collector");
+  if (clockStat) clockStat.textContent = (data.clock_speed || 1) + "x (" + ((data.clock_lag_ms || 0) / 1000).toFixed(1) + "s lag)";
+
   // Intake status badge (Phase 12)
   const intakeBadge = document.getElementById("intake-badge");
   if (intakeBadge) {
@@ -176,7 +343,31 @@ function renderServices(services) {
   }).join("");
 }
 
-// Fetch & render shops table with pagination & search
+// Manual Refresh button
+const btnManualRefresh = document.getElementById("btn-manual-refresh");
+if (btnManualRefresh) {
+  btnManualRefresh.addEventListener("click", async () => {
+    btnManualRefresh.disabled = true;
+    btnManualRefresh.textContent = "Refreshing...";
+    try {
+      await fetch("/api/refresh", { method: "POST" });
+      await pollStats();
+      await loadShops();
+      await loadRecentOrders();
+      await loadRecentLogs();
+      await loadVerifierReport();
+    } catch (err) {
+      console.warn("Manual refresh failed:", err);
+    } finally {
+      btnManualRefresh.disabled = false;
+      btnManualRefresh.textContent = "↻ Refresh";
+    }
+  });
+}
+
+// ==========================================
+// SHOPS TABLE (PAGINATION & SEARCH)
+// ==========================================
 async function loadShops() {
   try {
     const res = await fetch(`/api/shops?page=${currentPage}&limit=15&search=${encodeURIComponent(currentSearch)}`);
@@ -215,7 +406,7 @@ async function loadShops() {
   }
 }
 
-// Search input debounce
+// Search debounce
 let searchDebounce;
 const searchInput = document.getElementById("shop-search");
 if (searchInput) {
@@ -247,64 +438,80 @@ if (btnNext) {
   });
 }
 
-// Order Inspector search
+// ==========================================
+// ORDER INSPECTOR
+// ==========================================
+async function inspectOrder(orderID) {
+  if (!orderID) return;
+  const orderInput = document.getElementById("inspector-order-id");
+  if (orderInput) orderInput.value = orderID;
+
+  // Switch to inspector tab
+  document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
+  document.querySelectorAll(".panel").forEach(p => p.classList.remove("active"));
+  const tabBtn = document.querySelector('[data-tab="tab-inspector"]');
+  if (tabBtn) tabBtn.classList.add("active");
+  const panel = document.getElementById("tab-inspector");
+  if (panel) panel.classList.add("active");
+
+  try {
+    const res = await fetch(`/api/orders/${encodeURIComponent(orderID)}`);
+    const container = document.getElementById("inspector-results");
+    if (!res.ok) {
+      if (container) {
+        container.style.display = "block";
+        document.getElementById("insp-order-title").textContent = `Order "${orderID}" not found`;
+        document.getElementById("insp-merch").textContent = "-";
+        document.getElementById("insp-cust").textContent = "-";
+        document.getElementById("insp-amount").textContent = "-";
+        document.getElementById("insp-outcome").textContent = "NOT_FOUND";
+        document.getElementById("insp-score").textContent = "-";
+        document.getElementById("insp-loan-id").textContent = "-";
+        document.getElementById("insp-loan-state").textContent = "-";
+        document.getElementById("insp-status").textContent = "-";
+        document.getElementById("insp-timeline").innerHTML = "<li>No journey recorded yet for this order.</li>";
+        document.getElementById("insp-postings").innerHTML = "<li>No postings.</li>";
+      }
+      return;
+    }
+    const data = await res.json();
+    if (container) container.style.display = "block";
+
+    document.getElementById("insp-order-title").textContent = `Order Journey: ${data.order_id}`;
+    document.getElementById("insp-merch").textContent = data.merchant_id || "-";
+    document.getElementById("insp-cust").textContent = data.customer_id || "-";
+    document.getElementById("insp-amount").textContent = formatPaise(data.amount);
+    document.getElementById("insp-outcome").textContent = data.decision_outcome || "PENDING";
+    document.getElementById("insp-outcome").className = data.decision_outcome === "APPROVED" ? "badge badge-green" : "badge badge-red";
+    document.getElementById("insp-score").textContent = data.decision_score ? (data.decision_score / 100).toFixed(2) : "-";
+    document.getElementById("insp-loan-id").textContent = data.loan_id ? `#${data.loan_id}` : "-";
+    document.getElementById("insp-loan-state").textContent = data.loan_state || "-";
+    document.getElementById("insp-status").textContent = data.status || "-";
+
+    const tUl = document.getElementById("insp-timeline");
+    if (tUl) {
+      tUl.innerHTML = (data.timeline || []).map(t => `<li>${t}</li>`).join("");
+    }
+    const pUl = document.getElementById("insp-postings");
+    if (pUl) {
+      pUl.innerHTML = (data.postings && data.postings.length > 0)
+        ? data.postings.map(p => `<li><code>${p}</code></li>`).join("")
+        : "<li>No ledger postings for this journey.</li>";
+    }
+  } catch (err) {
+    console.warn("Order inspector error:", err);
+  }
+}
+
 const btnInspect = document.getElementById("btn-inspect");
 const orderInput = document.getElementById("inspector-order-id");
 if (btnInspect && orderInput) {
-  btnInspect.addEventListener("click", async () => {
-    const orderID = orderInput.value.trim();
-    if (!orderID) return;
-    try {
-      const res = await fetch(`/api/orders/${encodeURIComponent(orderID)}`);
-      const container = document.getElementById("inspector-results");
-      if (!res.ok) {
-        if (container) {
-          container.style.display = "block";
-          document.getElementById("insp-order-title").textContent = `Order "${orderID}" not found`;
-          document.getElementById("insp-merch").textContent = "-";
-          document.getElementById("insp-cust").textContent = "-";
-          document.getElementById("insp-amount").textContent = "-";
-          document.getElementById("insp-outcome").textContent = "NOT_FOUND";
-          document.getElementById("insp-score").textContent = "-";
-          document.getElementById("insp-loan-id").textContent = "-";
-          document.getElementById("insp-loan-state").textContent = "-";
-          document.getElementById("insp-status").textContent = "-";
-          document.getElementById("insp-timeline").innerHTML = "<li>No journey recorded yet for this order.</li>";
-          document.getElementById("insp-postings").innerHTML = "<li>No postings.</li>";
-        }
-        return;
-      }
-      const data = await res.json();
-      if (container) container.style.display = "block";
-
-      document.getElementById("insp-order-title").textContent = `Order Journey: ${data.order_id}`;
-      document.getElementById("insp-merch").textContent = data.merchant_id || "-";
-      document.getElementById("insp-cust").textContent = data.customer_id || "-";
-      document.getElementById("insp-amount").textContent = formatPaise(data.amount);
-      document.getElementById("insp-outcome").textContent = data.decision_outcome || "PENDING";
-      document.getElementById("insp-outcome").className = data.decision_outcome === "APPROVED" ? "badge badge-green" : "badge badge-red";
-      document.getElementById("insp-score").textContent = data.decision_score ? (data.decision_score / 100).toFixed(2) : "-";
-      document.getElementById("insp-loan-id").textContent = data.loan_id ? `#${data.loan_id}` : "-";
-      document.getElementById("insp-loan-state").textContent = data.loan_state || "-";
-      document.getElementById("insp-status").textContent = data.status || "-";
-
-      const tUl = document.getElementById("insp-timeline");
-      if (tUl) {
-        tUl.innerHTML = (data.timeline || []).map(t => `<li>${t}</li>`).join("");
-      }
-      const pUl = document.getElementById("insp-postings");
-      if (pUl) {
-        pUl.innerHTML = (data.postings && data.postings.length > 0)
-          ? data.postings.map(p => `<li><code>${p}</code></li>`).join("")
-          : "<li>No ledger postings for this journey.</li>";
-      }
-    } catch (err) {
-      console.warn("Order inspector error:", err);
-    }
-  });
+  btnInspect.addEventListener("click", () => inspectOrder(orderInput.value.trim()));
 }
 
-// Fetch Verifier Report
+// ==========================================
+// VERIFIER REPORT
+// ==========================================
 async function loadVerifierReport() {
   try {
     const res = await fetch("/api/verifier/latest");
@@ -323,7 +530,294 @@ if (btnRefVer) {
   btnRefVer.addEventListener("click", loadVerifierReport);
 }
 
-// Live Streaming: WebSocket with SSE fallback
+// ==========================================
+// TEST RUNNER WORKFLOW (PHASE 13)
+// ==========================================
+function clearConsole() {
+  const terminal = document.getElementById("job-terminal-output");
+  if (terminal) terminal.textContent = "";
+}
+
+function appendConsole(text) {
+  const terminal = document.getElementById("job-terminal-output");
+  if (!terminal) return;
+  terminal.textContent = text;
+  terminal.scrollTop = terminal.scrollHeight;
+}
+
+function updateJobTimer() {
+  if (!jobStartTime) return;
+  const elapsedSec = Math.floor((Date.now() - jobStartTime) / 1000);
+  const mm = String(Math.floor(elapsedSec / 60)).padStart(2, "0");
+  const ss = String(elapsedSec % 60).padStart(2, "0");
+  const el = document.getElementById("job-timer");
+  if (el) el.textContent = `${mm}:${ss}`;
+}
+
+function startTimer() {
+  jobStartTime = Date.now();
+  if (timerInterval) clearInterval(timerInterval);
+  timerInterval = setInterval(updateJobTimer, 1000);
+  updateJobTimer();
+}
+
+function stopTimer() {
+  if (timerInterval) {
+    clearInterval(timerInterval);
+    timerInterval = null;
+  }
+}
+
+async function runWorkflowStep(step) {
+  if (step === "verifier") {
+    await startVerifierJob();
+  } else if (step === "smoke") {
+    await startCustomLoadTest({ shops: 5, duration: 2, rate: 10, seed: 42, scenario: "constant" });
+  } else if (step === "100_const") {
+    await startCustomLoadTest({ shops: 100, duration: 15, rate: 50, seed: 42, scenario: "constant" });
+  } else if (step === "100_incr") {
+    await startCustomLoadTest({ shops: 100, duration: 15, rate: 100, seed: 42, scenario: "increasing" });
+  } else if (step === "300") {
+    await startCustomLoadTest({ shops: 300, duration: 15, rate: 150, seed: 42, scenario: "constant" });
+  } else if (step === "1000") {
+    alert("Phase 13 Safeguard: 1,000 Shops Benchmark is locked.\n\nPer Phase 13 specifications, you must first run and verify 100 shops and 300 shops, and obtain explicit user authorization before running the 1,000-shop test.");
+  }
+}
+
+async function startVerifierJob() {
+  clearConsole();
+  appendConsole("Submitting 16-point financial invariant verifier job...\n");
+  try {
+    const res = await adminFetch("/api/jobs/verifier", {});
+    const data = await res.json();
+    if (!res.ok) {
+      alert("Failed to start verifier: " + (data.error || res.statusText));
+      return;
+    }
+    monitorJob(data.job_id);
+  } catch (err) {
+    alert("Error: " + err.message);
+  }
+}
+
+async function startCustomLoadTest(overrideParams) {
+  let shops = overrideParams ? overrideParams.shops : parseInt(document.getElementById("test-param-shops").value, 10);
+  let duration = overrideParams ? overrideParams.duration : parseInt(document.getElementById("test-param-duration").value, 10);
+  let rate = overrideParams ? overrideParams.rate : parseInt(document.getElementById("test-param-rate").value, 10);
+  let seed = overrideParams ? overrideParams.seed : parseInt(document.getElementById("test-param-seed").value, 10);
+  let scenario = overrideParams ? overrideParams.scenario : document.getElementById("test-param-scenario").value;
+
+  if (shops > 300) {
+    alert("Phase 13 Safeguard: Shops scale is limited to 300 until explicit user approval for 1,000 shops is granted.");
+    return;
+  }
+
+  clearConsole();
+  appendConsole(`Submitting load test job: ${shops} shops, ${duration}s duration, ${rate} req/s rate, scenario ${scenario}...\n`);
+
+  try {
+    const res = await adminFetch("/api/jobs/loadtest", {
+      shops,
+      duration,
+      rate,
+      seed,
+      scenario
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      alert("Failed to start load test: " + (data.error || res.statusText));
+      return;
+    }
+    monitorJob(data.job_id);
+  } catch (err) {
+    alert("Error: " + err.message);
+  }
+}
+
+async function cancelCurrentJob() {
+  if (!currentJobId) return;
+  try {
+    const res = await adminFetch(`/api/jobs/${currentJobId}/cancel`, {});
+    const data = await res.json();
+    appendConsole("\n[OPS DASHBOARD] Cancellation request sent: " + JSON.stringify(data) + "\n");
+  } catch (err) {
+    alert("Cancel error: " + err.message);
+  }
+}
+
+function monitorJob(jobId) {
+  currentJobId = jobId;
+  startTimer();
+
+  const idText = document.getElementById("job-id-text");
+  if (idText) idText.textContent = "Job ID: " + jobId;
+
+  const statusBadge = document.getElementById("job-status-badge");
+  if (statusBadge) {
+    statusBadge.textContent = "RUNNING";
+    statusBadge.className = "badge badge-blue";
+  }
+
+  const btnCancel = document.getElementById("btn-cancel-job");
+  if (btnCancel) btnCancel.style.display = "inline-block";
+
+  const summaryGrid = document.getElementById("job-summary-grid");
+  if (summaryGrid) summaryGrid.style.display = "none";
+
+  if (jobPollInterval) clearInterval(jobPollInterval);
+
+  jobPollInterval = setInterval(async () => {
+    try {
+      const res = await fetch(`/api/jobs/${jobId}`);
+      if (!res.ok) return;
+      const job = await res.json();
+
+      appendConsole(job.output || "");
+
+      if (job.status === "COMPLETED" || job.status === "FAILED" || job.status === "CANCELLED") {
+        clearInterval(jobPollInterval);
+        jobPollInterval = null;
+        stopTimer();
+
+        if (statusBadge) {
+          statusBadge.textContent = job.status;
+          statusBadge.className = job.status === "COMPLETED" ? "badge badge-green" : "badge badge-red";
+        }
+        if (btnCancel) btnCancel.style.display = "none";
+
+        // Render summary if available
+        if (job.summary) {
+          if (summaryGrid) summaryGrid.style.display = "grid";
+          const th = document.getElementById("res-throughput");
+          if (th) th.textContent = (job.summary.actual_rate || 0).toFixed(1) + " req/s";
+          const ord = document.getElementById("res-total-orders");
+          if (ord) ord.textContent = job.summary.total_orders || 0;
+          const nmi = document.getElementById("res-nmi");
+          if (nmi) nmi.textContent = job.summary.needs_more_info || 0;
+          const acc = document.getElementById("res-accepted");
+          if (acc) acc.textContent = job.summary.accepted || 0;
+          const errs = document.getElementById("res-errors");
+          if (errs) errs.textContent = job.summary.errors || 0;
+          const lat = document.getElementById("res-latencies");
+          if (lat) lat.textContent = `${job.summary.latency_p50_ms || 0}ms / ${job.summary.latency_p95_ms || 0}ms / ${job.summary.latency_p99_ms || 0}ms`;
+        }
+
+        // Post-run system sync
+        await fetch("/api/refresh", { method: "POST" });
+        pollStats();
+        loadVerifierReport();
+        loadJobHistory();
+        loadRecentOrders();
+        loadRecentLogs();
+      }
+    } catch (e) {
+      console.warn("Job polling error:", e);
+    }
+  }, 1000);
+}
+
+async function loadJobHistory() {
+  try {
+    const res = await fetch("/api/jobs");
+    if (!res.ok) return;
+    const jobs = await res.json();
+    const tbody = document.getElementById("job-history-tbody");
+    if (!tbody) return;
+
+    if (!jobs || jobs.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="6" style="text-align: center; color: #888;">No test jobs executed yet in this session</td></tr>`;
+      return;
+    }
+
+    tbody.innerHTML = jobs.slice().reverse().map(j => {
+      const isSuccess = j.status === "COMPLETED";
+      const statusClass = isSuccess ? "badge-green" : (j.status === "RUNNING" ? "badge-blue" : "badge-red");
+      const durationSec = j.completed_at ? Math.round((new Date(j.completed_at) - new Date(j.started_at)) / 1000) + "s" : "running";
+      return `
+        <tr>
+          <td><code>${j.id}</code></td>
+          <td><strong>${j.type}</strong></td>
+          <td><span class="badge ${statusClass}">${j.status}</span></td>
+          <td><code>${JSON.stringify(j.params || {})}</code></td>
+          <td>${formatDateTime(j.started_at)}</td>
+          <td>${durationSec}</td>
+        </tr>
+      `;
+    }).join("");
+  } catch (err) {
+    console.warn("Failed to load jobs history:", err);
+  }
+}
+
+// ==========================================
+// RECENT ACTIVITY & LOGS
+// ==========================================
+async function loadRecentOrders() {
+  try {
+    const res = await fetch("/api/orders/recent?limit=15");
+    if (!res.ok) return;
+    const orders = await res.json();
+    const tbody = document.getElementById("recent-orders-tbody");
+    if (!tbody) return;
+
+    if (!orders || orders.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="7" style="text-align: center; color: #888;">No orders recorded in lending_db yet</td></tr>`;
+      return;
+    }
+
+    tbody.innerHTML = orders.map(o => {
+      const statusClass = (o.status === "FUNDED" || o.status === "ACCEPTED") ? "badge-green" : "badge-blue";
+      return `
+        <tr>
+          <td><code>${o.order_id}</code></td>
+          <td><code>${o.merchant_id}</code></td>
+          <td><code>${o.customer_id}</code></td>
+          <td>${formatPaise(o.amount)}</td>
+          <td><span class="badge ${statusClass}">${o.status}</span></td>
+          <td>${formatDateTime(o.created_at)}</td>
+          <td><button class="btn btn-secondary btn-sm" onclick="inspectOrder('${o.order_id}')">Inspect</button></td>
+        </tr>
+      `;
+    }).join("");
+  } catch (err) {
+    console.warn("Failed to load recent orders:", err);
+  }
+}
+
+async function loadRecentLogs() {
+  try {
+    const res = await fetch("/api/logs/recent?limit=25");
+    if (!res.ok) return;
+    const logs = await res.json();
+    const tbody = document.getElementById("recent-logs-tbody");
+    if (!tbody) return;
+
+    if (!logs || logs.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; color: #888;">No recent logs</td></tr>`;
+      return;
+    }
+
+    tbody.innerHTML = logs.map(l => {
+      const isSuccess = l.status === "SUCCESS";
+      const statusClass = isSuccess ? "badge-green" : "badge-red";
+      return `
+        <tr>
+          <td><code>${l.timestamp ? new Date(l.timestamp).toLocaleTimeString() : "-"}</code></td>
+          <td><code>${l.target}</code></td>
+          <td><strong>${l.action}</strong></td>
+          <td><span class="badge ${statusClass}">${l.status}</span></td>
+          <td>${l.message || ""}</td>
+        </tr>
+      `;
+    }).join("");
+  } catch (err) {
+    console.warn("Failed to load recent logs:", err);
+  }
+}
+
+// ==========================================
+// WEBSOCKET & SSE STREAMING
+// ==========================================
 function connectStream() {
   const wsDot = document.getElementById("ws-dot");
   const wsStatus = document.getElementById("ws-status");
@@ -354,7 +848,6 @@ function connectStream() {
     ws.onclose = () => {
       if (wsDot) wsDot.className = "status-dot";
       if (wsStatus) wsStatus.textContent = "CONNECTING (SSE)...";
-      // Fallback to SSE
       connectSSE();
     };
 
@@ -386,7 +879,6 @@ function connectSSE() {
       if (wsDot) wsDot.className = "status-dot";
       if (wsStatus) wsStatus.textContent = "POLLING";
       evtSource.close();
-      // Polling fallback
       setInterval(pollStats, 2000);
     };
   } catch (err) {
@@ -404,7 +896,9 @@ async function pollStats() {
   } catch (e) {}
 }
 
-// Operational Control Handlers & Audit Log (Phase 12)
+// ==========================================
+// CONTROLS & FAULT INJECTION (PHASE 12)
+// ==========================================
 function renderControlLogs(logs) {
   const tbody = document.getElementById("logs-tbody");
   if (!tbody) return;
@@ -427,33 +921,6 @@ function renderControlLogs(logs) {
   }).join("");
 }
 
-async function adminFetch(url, body) {
-  let token = localStorage.getItem("deferra_admin_token") || "deferra-admin-token";
-  let res = await fetch(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "X-Admin-Token": token
-    },
-    body: JSON.stringify(body)
-  });
-  if (res.status === 401) {
-    const inputToken = prompt("Enter Admin Token for operational control authorization:");
-    if (inputToken) {
-      localStorage.setItem("deferra_admin_token", inputToken);
-      res = await fetch(url, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Admin-Token": inputToken
-        },
-        body: JSON.stringify(body)
-      });
-    }
-  }
-  return res;
-}
-
 async function controlShops(action, shops) {
   try {
     const res = await adminFetch("/api/controls/shops", { action, shops: shops || [] });
@@ -463,7 +930,7 @@ async function controlShops(action, shops) {
     }
     pollStats();
   } catch (err) {
-    alert("Network error: " + err.message);
+    alert("Error: " + err.message);
   }
 }
 
@@ -479,7 +946,7 @@ async function scaleShops() {
     }
     pollStats();
   } catch (err) {
-    alert("Network error: " + err.message);
+    alert("Error: " + err.message);
   }
 }
 
@@ -492,7 +959,7 @@ async function toggleIntake(enabled) {
     }
     pollStats();
   } catch (err) {
-    alert("Network error: " + err.message);
+    alert("Error: " + err.message);
   }
 }
 
@@ -508,7 +975,7 @@ async function controlClock(action, speed, duration) {
     }
     pollStats();
   } catch (err) {
-    alert("Network error: " + err.message);
+    alert("Error: " + err.message);
   }
 }
 
@@ -523,15 +990,18 @@ async function injectFault(action, delayMs) {
     }
     pollStats();
   } catch (err) {
-    alert("Network error: " + err.message);
+    alert("Error: " + err.message);
   }
 }
 
 // Initial Boot
 window.addEventListener("DOMContentLoaded", () => {
+  getAdminToken();
+  testAuthToken();
   connectStream();
   loadShops();
   loadVerifierReport();
+  loadRecentOrders();
+  loadRecentLogs();
+  loadJobHistory();
 });
-
-

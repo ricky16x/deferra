@@ -47,15 +47,15 @@ services:
     image: apache/kafka:3.9.0
     container_name: deferra-kafka
     ports:
-      - "9092:9092"
+      - "9092:29092"
       - "9093:9093"
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
-      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,PLAINTEXT_HOST://:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:9092
       KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
       KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
@@ -170,6 +170,7 @@ services:
     container_name: deferra-checkout-api
     environment:
       PORT: 8081
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-deferra_admin_secret_token}
       DATABASE_URL: postgres://checkout_svc:checkout_pass@postgres:5432/identity_db?sslmode=disable
       REDIS_ADDR: redis:6379
       BUREAU_URL: http://bureau-service:8083
@@ -257,6 +258,12 @@ services:
     environment:
       PORT: 8080
       STATIC_DIR: /web/ops
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-deferra_admin_secret_token}
+      PGHOST: postgres
+      PGPORT: 5432
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/lending_db?sslmode=disable
+      LEDGER_DB_URL: postgres://postgres:postgres@postgres:5432/ledger_db?sslmode=disable
+      REDIS_ADDR: redis:6379
       KAFKA_BROKERS: kafka:9092
       CHECKOUT_URL: http://checkout-api:8081
       DECISION_URL: http://decision-engine:8082
@@ -265,9 +272,18 @@ services:
       LOAN_URL: http://loan-service:8085
       COLLECTOR_URL: http://collector:8086
       EVENTS_URL: http://events:8087
+      REPORT_DIR: /reports
+      DATA_DIR: /data
+      BIN_DIR: /bin_tools
+    volumes:
+      - ./bin:/bin_tools:ro
+      - ./reports:/reports:rw
+      - ./data:/data:ro
     ports:
       - "8080:8080"
     depends_on:
+      postgres:
+        condition: service_healthy
       kafka:
         condition: service_healthy
       checkout-api:
