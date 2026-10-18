@@ -305,4 +305,3 @@ func main() {
 		_ = server.Shutdown(shutdownCtx)
 	}
 }
-

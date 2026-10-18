@@ -211,6 +211,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /admin/intake", s.handleAdminIntake)
 	mux.HandleFunc("POST /v1/applications", s.handleApplication)
 	mux.HandleFunc("POST /v1/offers/{offer_id}/accept", s.handleAcceptOfferProxy)
+	mux.HandleFunc("POST /v1/loans/{loan_id}/returns", s.handleReturnProxy)
 	return mux
 }
 
@@ -623,6 +624,31 @@ func (s *Server) handleAcceptOfferProxy(w http.ResponseWriter, r *http.Request) 
 
 	acceptURL := fmt.Sprintf("%s/v1/offers/%s/accept", s.loanURL, offerID)
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, acceptURL, bytes.NewReader(bodyBytes))
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "loan service unavailable"})
+		return
+	}
+	defer resp.Body.Close()
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(resp.StatusCode)
+	_, _ = io.Copy(w, resp.Body)
+}
+
+// handleReturnProxy proxies goods returns to loan-service per Spec Section 2.7
+func (s *Server) handleReturnProxy(w http.ResponseWriter, r *http.Request) {
+	loanID := r.PathValue("loan_id")
+	bodyBytes, _ := io.ReadAll(r.Body)
+
+	returnURL := fmt.Sprintf("%s/v1/loans/%s/returns", s.loanURL, loanID)
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, returnURL, bytes.NewReader(bodyBytes))
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return

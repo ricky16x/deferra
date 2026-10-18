@@ -1,0 +1,531 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"math/rand"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/ricky16x/deferra/internal/bureau"
+	"github.com/ricky16x/deferra/internal/money"
+	"github.com/ricky16x/deferra/internal/scorecard"
+)
+
+// CustomerProfile represents a customer profile loaded from data/profiles.jsonl.
+type CustomerProfile struct {
+	PAN            string      `json:"pan"`
+	PANHash        string      `json:"pan_hash"`
+	Mobile         string      `json:"mobile"`
+	Name           string      `json:"name"`
+	DateOfBirth    string      `json:"date_of_birth"`
+	DeclaredIncome money.Money `json:"declared_income"`
+	Employment     string      `json:"employment"`
+	Archetype      string      `json:"archetype"`
+	Behavior       string      `json:"behavior"`
+	ReturnRate     float64     `json:"return_rate"`
+}
+
+// ShopBehavior represents a shop acceptance range loaded from data/shop_behavior.jsonl.
+type ShopBehavior struct {
+	MerchantID string `json:"merchant_id"`
+	MinAccept  int    `json:"min_accept"`
+	MaxAccept  int    `json:"max_accept"`
+	Width      int    `json:"width"`
+}
+
+// ShopSim represents an autonomous shop simulator running as a goroutine.
+type ShopSim struct {
+	ID        string
+	Secret    string
+	MinAccept int
+	MaxAccept int
+}
+
+// LoadgenConfig holds configuration for the load test run per Spec Section 13.
+type LoadgenConfig struct {
+	Shops           int
+	Duration        time.Duration
+	Rate            int // target orders per second across all shops
+	NewRatio        float64
+	HotCustomerRate float64
+	DupRate         float64
+	ReturnRate      float64
+	EarlyRepayRate  float64
+	Seed            int64
+	CheckoutURL     string
+	LoanURL         string
+	CollectorURL    string
+	DataDir         string
+	TranscriptDir   string
+}
+
+// Metrics tracks real throughput, latency, and error counts.
+type Metrics struct {
+	OrdersSubmitted  atomic.Int64
+	NeedsMoreInfo    atomic.Int64
+	Approvals        atomic.Int64
+	Declines         atomic.Int64
+	AcceptedOffers   atomic.Int64
+	Walkaways        atomic.Int64
+	LoansFunded      atomic.Int64
+	ReturnsProcessed atomic.Int64
+	RepaymentsDone   atomic.Int64
+	DuplicateRejects atomic.Int64
+	ReplayRejects    atomic.Int64
+	Errors           atomic.Int64
+	mu               sync.Mutex
+	Latencies        []time.Duration
+}
+
+func (m *Metrics) RecordLatency(d time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.Latencies = append(m.Latencies, d)
+}
+
+func (m *Metrics) Percentiles() (p50, p95, p99 time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := len(m.Latencies)
+	if n == 0 {
+		return 0, 0, 0
+	}
+	// Quick selection / sort slice copy
+	sorted := make([]time.Duration, n)
+	copy(sorted, m.Latencies)
+	// Simple bubble/insertion sort or slice sorting
+	for i := 0; i < n; i++ {
+		for j := i + 1; j < n; j++ {
+			if sorted[i] > sorted[j] {
+				sorted[i], sorted[j] = sorted[j], sorted[i]
+			}
+		}
+	}
+	p50 = sorted[n*50/100]
+	p95 = sorted[n*95/100]
+	p99 = sorted[n*99/100]
+	return
+}
+
+func signRequest(secret, method, path, ts, nonce string, body []byte) string {
+	h := sha256.Sum256(body)
+	bodyHash := hex.EncodeToString(h[:])
+	payload := method + "\n" + path + "\n" + ts + "\n" + nonce + "\n" + bodyHash
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(payload))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func loadOrGenerateProfiles(dataDir string, count int, seed int64) []CustomerProfile {
+	profFile := filepath.Join(dataDir, "profiles.jsonl")
+	var profiles []CustomerProfile
+
+	if data, err := os.ReadFile(profFile); err == nil {
+		for _, line := range strings.Split(string(data), "\n") {
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			var p CustomerProfile
+			if err := json.Unmarshal([]byte(line), &p); err == nil {
+				profiles = append(profiles, p)
+			}
+		}
+		if len(profiles) >= count {
+			return profiles[:count]
+		}
+	}
+
+	// Generate synthetically if file missing
+	rng := rand.New(rand.NewSource(seed))
+	gen := bureau.NewSyntheticGenerator(seed)
+	now := time.Now().UTC()
+
+	profiles = make([]CustomerProfile, count)
+	for i := 0; i < count; i++ {
+		arch := bureau.ArchetypePrime
+		if i%3 == 0 {
+			arch = bureau.ArchetypeNearPrime
+		}
+		ind, _, _ := gen.GenerateIndividualWithTradelines(arch, now)
+		profiles[i] = CustomerProfile{
+			PAN:            ind.PAN,
+			PANHash:        ind.PANHash,
+			Mobile:         ind.Mobile,
+			Name:           ind.Name,
+			DateOfBirth:    ind.DOB.Format("2006-01-02"),
+			DeclaredIncome: money.FromPaise(int64((30000 + rng.Intn(40000)) * 100)),
+			Employment:     "salaried",
+			Archetype:      arch,
+			Behavior:       "pays_free_period",
+			ReturnRate:     0.05,
+		}
+	}
+	return profiles
+}
+
+func loadOrGenerateShops(dataDir string, count int, seed int64) []ShopSim {
+	shopFile := filepath.Join(dataDir, "shop_behavior.jsonl")
+	var shops []ShopSim
+	rng := rand.New(rand.NewSource(seed + 100))
+
+	ranges := make(map[string][2]int)
+	if data, err := os.ReadFile(shopFile); err == nil {
+		for _, line := range strings.Split(string(data), "\n") {
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			var sb ShopBehavior
+			if err := json.Unmarshal([]byte(line), &sb); err == nil {
+				ranges[sb.MerchantID] = [2]int{sb.MinAccept, sb.MaxAccept}
+			}
+		}
+	}
+
+	for i := 0; i < count; i++ {
+		mID := fmt.Sprintf("merch_%04d", i+1)
+		mac := hmac.New(sha256.New, []byte(fmt.Sprintf("secret_seed_%d", seed)))
+		mac.Write([]byte(mID))
+		secret := hex.EncodeToString(mac.Sum(nil))[:32]
+
+		minA := 30
+		maxA := 60
+		if r, ok := ranges[mID]; ok {
+			minA, maxA = r[0], r[1]
+		} else {
+			minA = 10 + rng.Intn(51)
+			maxA = minA + 10 + rng.Intn(21)
+			if maxA > 95 {
+				maxA = 95
+			}
+		}
+
+		shops = append(shops, ShopSim{
+			ID:        mID,
+			Secret:    secret,
+			MinAccept: minA,
+			MaxAccept: maxA,
+		})
+	}
+	return shops
+}
+
+// RunLoadTest executes the distributed multi-shop load test.
+func RunLoadTest(ctx context.Context, cfg LoadgenConfig) (*Metrics, error) {
+	metrics := &Metrics{}
+	client := &http.Client{Timeout: 10 * time.Second}
+
+	profiles := loadOrGenerateProfiles(cfg.DataDir, 5000, cfg.Seed)
+	shops := loadOrGenerateShops(cfg.DataDir, cfg.Shops, cfg.Seed)
+
+	slog.Info("starting load generator", "shops", len(shops), "profiles", len(profiles), "duration", cfg.Duration, "target_rate", cfg.Rate)
+
+	// Identify hot customers for concurrent exposure testing
+	hotCount := int(float64(len(profiles)) * cfg.HotCustomerRate)
+	if hotCount < 1 {
+		hotCount = 1
+	}
+	hotCustomers := profiles[:hotCount]
+
+	var wg sync.WaitGroup
+	deadline := time.Now().Add(cfg.Duration)
+
+	// Rate limiting interval per shop
+	ordersPerShopSec := float64(cfg.Rate) / float64(len(shops))
+	if ordersPerShopSec <= 0 {
+		ordersPerShopSec = 1
+	}
+	shopInterval := time.Duration(float64(time.Second) / ordersPerShopSec)
+	if shopInterval < 10*time.Millisecond {
+		shopInterval = 10 * time.Millisecond
+	}
+
+	for shopIdx, shop := range shops {
+		wg.Add(1)
+		go func(sIdx int, s ShopSim) {
+			defer wg.Done()
+			rng := rand.New(rand.NewSource(cfg.Seed + int64(sIdx)*1000))
+			ticker := time.NewTicker(shopInterval)
+			defer ticker.Stop()
+
+			orderSeq := 0
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					if time.Now().After(deadline) {
+						return
+					}
+					orderSeq++
+					orderID := fmt.Sprintf("ord_%s_%06d", s.ID, orderSeq)
+
+					// Pick customer: hot customer or normal customer
+					var cust CustomerProfile
+					if rng.Float64() < cfg.HotCustomerRate {
+						cust = hotCustomers[rng.Intn(len(hotCustomers))]
+					} else {
+						cust = profiles[rng.Intn(len(profiles))]
+					}
+
+					amount := money.FromPaise(int64((5000 + rng.Intn(20000)) * 100))
+
+					// Step 1: Initial Application
+					appReq := map[string]any{
+						"order_id": orderID,
+						"amount":   amount,
+						"mobile":   cust.Mobile,
+						"pan":      cust.PAN,
+						"consent": map[string]any{
+							"given":        true,
+							"purpose":      "credit_assessment",
+							"text_version": "v1",
+							"ts":           time.Now().UnixMilli(),
+						},
+						"merchant_signals": map[string]any{
+							"merchant_rating":      4.2,
+							"customer_orders_90d":  5,
+							"customer_returns_90d": 0,
+						},
+					}
+
+					// If new customer ratio triggers, do not send income initially to test NEEDS_MORE_INFO flow
+					isNew := (rng.Float64() < cfg.NewRatio)
+					if !isNew {
+						appReq["income"] = map[string]any{
+							"monthly_income":  cust.DeclaredIncome,
+							"employment_type": cust.Employment,
+							"date_of_birth":   cust.DateOfBirth,
+						}
+					}
+
+					bodyBytes, _ := json.Marshal(appReq)
+					start := time.Now()
+
+					ts := fmt.Sprintf("%d", time.Now().UnixMilli())
+					nonce := fmt.Sprintf("nonce_%s_%d", s.ID, time.Now().UnixNano())
+					sig := signRequest(s.Secret, "POST", "/v1/applications", ts, nonce, bodyBytes)
+
+					httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.CheckoutURL+"/v1/applications", bytes.NewReader(bodyBytes))
+					if err != nil {
+						metrics.Errors.Add(1)
+						continue
+					}
+					httpReq.Header.Set("Content-Type", "application/json")
+					httpReq.Header.Set("X-Merchant-Id", s.ID)
+					httpReq.Header.Set("X-Timestamp", ts)
+					httpReq.Header.Set("X-Nonce", nonce)
+					httpReq.Header.Set("X-Signature", sig)
+
+					resp, err := client.Do(httpReq)
+					metrics.OrdersSubmitted.Add(1)
+					if err != nil {
+						metrics.Errors.Add(1)
+						continue
+					}
+					metrics.RecordLatency(time.Since(start))
+
+					respBytes, _ := io.ReadAll(resp.Body)
+					resp.Body.Close()
+
+					var appResp map[string]any
+					_ = json.Unmarshal(respBytes, &appResp)
+
+					// Step 1b: If NEEDS_MORE_INFO, resubmit with income block
+					if resp.StatusCode == http.StatusUnprocessableEntity {
+						metrics.NeedsMoreInfo.Add(1)
+						appReq["income"] = map[string]any{
+							"monthly_income":  cust.DeclaredIncome,
+							"employment_type": cust.Employment,
+							"date_of_birth":   cust.DateOfBirth,
+						}
+						resubBytes, _ := json.Marshal(appReq)
+						ts2 := fmt.Sprintf("%d", time.Now().UnixMilli())
+						nonce2 := fmt.Sprintf("nonce_%s_%d_resub", s.ID, time.Now().UnixNano())
+						sig2 := signRequest(s.Secret, "POST", "/v1/applications", ts2, nonce2, resubBytes)
+
+						rReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, cfg.CheckoutURL+"/v1/applications", bytes.NewReader(resubBytes))
+						rReq.Header.Set("Content-Type", "application/json")
+						rReq.Header.Set("X-Merchant-Id", s.ID)
+						rReq.Header.Set("X-Timestamp", ts2)
+						rReq.Header.Set("X-Nonce", nonce2)
+						rReq.Header.Set("X-Signature", sig2)
+
+						rResp, rErr := client.Do(rReq)
+						if rErr == nil {
+							rBytes, _ := io.ReadAll(rResp.Body)
+							rResp.Body.Close()
+							_ = json.Unmarshal(rBytes, &appResp)
+							resp.StatusCode = rResp.StatusCode
+						}
+					}
+
+					// Check status
+					status, _ := appResp["status"].(string)
+					if status == scorecard.OutcomeApproved {
+						metrics.Approvals.Add(1)
+						offerID, _ := appResp["offer_id"].(string)
+
+						// Step 2: Offer Acceptance
+						// Draw acceptance threshold from shop's range
+						targetP := s.MinAccept + rng.Intn(s.MaxAccept-s.MinAccept+1)
+						roll := rng.Intn(100)
+						if roll <= targetP {
+							metrics.AcceptedOffers.Add(1)
+
+							acceptBody, _ := json.Marshal(map[string]any{
+								"order_id":     orderID,
+								"tenor_months": 3,
+							})
+							acceptURL := fmt.Sprintf("%s/v1/offers/%s/accept", cfg.CheckoutURL, offerID)
+							aReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, acceptURL, bytes.NewReader(acceptBody))
+							aReq.Header.Set("Content-Type", "application/json")
+
+							aResp, aErr := client.Do(aReq)
+							if aErr == nil {
+								defer aResp.Body.Close()
+								if aResp.StatusCode == http.StatusCreated || aResp.StatusCode == http.StatusOK {
+									metrics.LoansFunded.Add(1)
+									var fResp map[string]any
+									fBytes, _ := io.ReadAll(aResp.Body)
+									_ = json.Unmarshal(fBytes, &fResp)
+									loanIDFloat, _ := fResp["loan_id"].(float64)
+									loanID := int64(loanIDFloat)
+
+									// Step 3: Customer follow-up simulator actions
+									if loanID > 0 {
+										// Early repayment check
+										if rng.Float64() < cfg.EarlyRepayRate {
+											repayBody, _ := json.Marshal(map[string]any{
+												"amount":          amount,
+												"idempotency_key": fmt.Sprintf("repay_%s", orderID),
+											})
+											repayURL := fmt.Sprintf("%s/v1/loans/%d/repayments", cfg.LoanURL, loanID)
+											rpReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, repayURL, bytes.NewReader(repayBody))
+											rpReq.Header.Set("Content-Type", "application/json")
+											if rpResp, rpErr := client.Do(rpReq); rpErr == nil {
+												rpResp.Body.Close()
+												metrics.RepaymentsDone.Add(1)
+											}
+										}
+
+										// Return of goods check
+										if rng.Float64() < cfg.ReturnRate {
+											retBody, _ := json.Marshal(map[string]any{
+												"return_id": fmt.Sprintf("ret_%s", orderID),
+												"amount":    amount / 2, // partial return
+											})
+											retURL := fmt.Sprintf("%s/v1/loans/%d/returns", cfg.CheckoutURL, loanID)
+											rtReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, retURL, bytes.NewReader(retBody))
+											rtReq.Header.Set("Content-Type", "application/json")
+											if rtResp, rtErr := client.Do(rtReq); rtErr == nil {
+												rtResp.Body.Close()
+												metrics.ReturnsProcessed.Add(1)
+											}
+										}
+									}
+								}
+							}
+						} else {
+							metrics.Walkaways.Add(1)
+						}
+					} else {
+						metrics.Declines.Add(1)
+					}
+
+					// Fault Injection: Replay Nonce
+					if rng.Float64() < cfg.DupRate {
+						rReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, cfg.CheckoutURL+"/v1/applications", bytes.NewReader(bodyBytes))
+						rReq.Header.Set("Content-Type", "application/json")
+						rReq.Header.Set("X-Merchant-Id", s.ID)
+						rReq.Header.Set("X-Timestamp", ts)
+						rReq.Header.Set("X-Nonce", nonce) // Replayed nonce
+						rReq.Header.Set("X-Signature", sig)
+						if rResp, rErr := client.Do(rReq); rErr == nil {
+							rResp.Body.Close()
+							if rResp.StatusCode == http.StatusUnauthorized || rResp.StatusCode == http.StatusForbidden {
+								metrics.ReplayRejects.Add(1)
+							}
+						}
+					}
+				}
+			}
+		}(shopIdx, shop)
+	}
+
+	wg.Wait()
+	return metrics, nil
+}
+
+func main() {
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
+		Level: slog.LevelInfo,
+	}))
+	slog.SetDefault(logger)
+
+	var cfg LoadgenConfig
+	flag.IntVar(&cfg.Shops, "shops", 100, "number of concurrent shop simulators")
+	flag.DurationVar(&cfg.Duration, "duration", 10*time.Second, "duration of load test run")
+	flag.IntVar(&cfg.Rate, "rate", 50, "target orders per second")
+	flag.Float64Var(&cfg.NewRatio, "new-ratio", 0.3, "ratio of new customers (triggering NEEDS_MORE_INFO)")
+	flag.Float64Var(&cfg.HotCustomerRate, "hot-customers", 0.02, "ratio of hot customer concurrent orders")
+	flag.Float64Var(&cfg.DupRate, "dup-rate", 0.02, "fault injection: duplicate & replayed nonce rate")
+	flag.Float64Var(&cfg.ReturnRate, "return-rate", 0.05, "ratio of goods returns")
+	flag.Float64Var(&cfg.EarlyRepayRate, "early-repay", 0.20, "ratio of early repayments")
+	flag.Int64Var(&cfg.Seed, "seed", 42, "random seed")
+	flag.StringVar(&cfg.CheckoutURL, "checkout-url", "http://localhost:8081", "checkout-api URL")
+	flag.StringVar(&cfg.LoanURL, "loan-url", "http://localhost:8085", "loan-service URL")
+	flag.StringVar(&cfg.CollectorURL, "collector-url", "http://localhost:8086", "collector URL")
+	flag.StringVar(&cfg.DataDir, "data-dir", "data", "directory for profiles and shop behavior")
+	flag.StringVar(&cfg.TranscriptDir, "transcript-dir", "reports/transcripts", "directory for transcripts")
+	flag.Parse()
+
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+
+	metrics, err := RunLoadTest(ctx, cfg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Load test failed: %v\n", err)
+		os.Exit(1)
+	}
+
+	p50, p95, p99 := metrics.Percentiles()
+
+	fmt.Println("\n==========================================================================================")
+	fmt.Println("                             DEFERRA LOAD TEST RESULTS                                   ")
+	fmt.Println("==========================================================================================")
+	fmt.Printf("Shops:              %d\n", cfg.Shops)
+	fmt.Printf("Duration:           %v\n", cfg.Duration)
+	fmt.Printf("Target Rate:        %d orders/sec\n", cfg.Rate)
+	fmt.Printf("Total Orders:       %d\n", metrics.OrdersSubmitted.Load())
+	fmt.Printf("NEEDS_MORE_INFO:    %d\n", metrics.NeedsMoreInfo.Load())
+	fmt.Printf("Approved Offers:    %d\n", metrics.Approvals.Load())
+	fmt.Printf("Declined Offers:    %d\n", metrics.Declines.Load())
+	fmt.Printf("Offers Accepted:    %d\n", metrics.AcceptedOffers.Load())
+	fmt.Printf("Offers Abandoned:   %d (walkaways)\n", metrics.Walkaways.Load())
+	fmt.Printf("Loans Funded:       %d\n", metrics.LoansFunded.Load())
+	fmt.Printf("Returns Processed:  %d\n", metrics.ReturnsProcessed.Load())
+	fmt.Printf("Repayments Done:    %d\n", metrics.RepaymentsDone.Load())
+	fmt.Printf("Replayed Nonce Rej: %d\n", metrics.ReplayRejects.Load())
+	fmt.Printf("Errors / Timeouts:  %d\n", metrics.Errors.Load())
+	fmt.Println("------------------------------------------------------------------------------------------")
+	fmt.Printf("Latency (p50):      %v\n", p50)
+	fmt.Printf("Latency (p95):      %v\n", p95)
+	fmt.Printf("Latency (p99):      %v\n", p99)
+	fmt.Println("==========================================================================================")
+}

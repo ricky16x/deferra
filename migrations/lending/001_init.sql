@@ -89,6 +89,8 @@ CREATE TABLE IF NOT EXISTS returns (
     return_id VARCHAR(64) NOT NULL UNIQUE,
     loan_id BIGINT NOT NULL REFERENCES loans(id) ON DELETE CASCADE,
     amount BIGINT NOT NULL,
+    principal_reduced BIGINT NOT NULL DEFAULT 0,
+    excess_refund BIGINT NOT NULL DEFAULT 0,
     source VARCHAR(16) NOT NULL DEFAULT 'run',
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );

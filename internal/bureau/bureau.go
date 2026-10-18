@@ -573,20 +573,46 @@ func (s *PGStore) Furnish(ctx context.Context, req FurnishRequest) error {
 		return ErrEmptyPANHash
 	}
 
-	query := `
-		INSERT INTO tradelines (individual_id, pan_hash, lender, type, sanctioned, outstanding, emi, opened, status, worst_dpd_12m, missed_payments_24m, source, created_at)
-		VALUES (
-			COALESCE((SELECT id FROM individuals WHERE pan_hash = $1), 0),
-			$1, $2, $3, $4, $5, $6, NOW(), $7, $8, $9, $10, NOW()
+	// Try updating existing tradeline for this pan_hash, lender, and type first
+	updateQuery := `
+		UPDATE tradelines
+		SET outstanding = $1, status = $2, worst_dpd_12m = $3, missed_payments_24m = $4
+		WHERE id = (
+			SELECT id FROM tradelines
+			WHERE pan_hash = $5 AND lender = $6 AND type = $7
+			ORDER BY id DESC LIMIT 1
 		)
 	`
-	source := req.Source
-	if source == "" {
-		source = DefaultSource
+	cmdTag, err := s.pool.Exec(ctx, updateQuery, req.Outstanding.Paise(), req.Status, req.DPD, req.MissedPayments, req.PANHash, req.Lender, req.Type)
+	if err != nil {
+		return err
 	}
 
-	_, err := s.pool.Exec(ctx, query, req.PANHash, req.Lender, req.Type, req.Sanctioned.Paise(), req.Outstanding.Paise(), req.EMI.Paise(), req.Status, req.DPD, req.MissedPayments, source)
-	return err
+	if cmdTag.RowsAffected() == 0 {
+		query := `
+			INSERT INTO tradelines (individual_id, pan_hash, lender, type, sanctioned, outstanding, emi, opened, status, worst_dpd_12m, missed_payments_24m, source, created_at)
+			VALUES (
+				COALESCE((SELECT id FROM individuals WHERE pan_hash = $1), 0),
+				$1, $2, $3, $4, $5, $6, NOW(), $7, $8, $9, $10, NOW()
+			)
+		`
+		source := req.Source
+		if source == "" {
+			source = DefaultSource
+		}
+
+		_, err = s.pool.Exec(ctx, query, req.PANHash, req.Lender, req.Type, req.Sanctioned.Paise(), req.Outstanding.Paise(), req.EMI.Paise(), req.Status, req.DPD, req.MissedPayments, source)
+		if err != nil {
+			return err
+		}
+	}
+
+	// Update individual score if defaulted
+	if req.Status == "defaulted" || req.Status == "written_off" {
+		_, _ = s.pool.Exec(ctx, `UPDATE individuals SET score = LEAST(score, 480), archetype = 'subprime' WHERE pan_hash = $1`, req.PANHash)
+	}
+
+	return nil
 }
 
 func (s *PGStore) GetEnquiries(ctx context.Context, panHash string) ([]Enquiry, error) {

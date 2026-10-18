@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -163,6 +164,35 @@ type Payment struct {
 	CreatedAt     time.Time   `json:"created_at"`
 }
 
+// Return model per Spec Section 2.7
+type Return struct {
+	ID               int64       `json:"id"`
+	ReturnID         string      `json:"return_id"`
+	LoanID           int64       `json:"loan_id"`
+	Amount           money.Money `json:"amount"` // in paise
+	PrincipalReduced money.Money `json:"principal_reduced"`
+	ExcessRefund     money.Money `json:"excess_refund"`
+	Source           string      `json:"source"`
+	CreatedAt        time.Time   `json:"created_at"`
+}
+
+// ProcessReturnRequest payload from shop per Spec Section 2.7 & 6.2
+type ProcessReturnRequest struct {
+	ReturnID string      `json:"return_id"`
+	Amount   money.Money `json:"amount"`
+}
+
+// ProcessReturnResponse returned after return is recorded per Spec Section 2.7
+type ProcessReturnResponse struct {
+	ReturnID         string      `json:"return_id"`
+	LoanID           int64       `json:"loan_id"`
+	Amount           money.Money `json:"amount"`
+	PrincipalReduced money.Money `json:"principal_reduced"`
+	ExcessRefund     money.Money `json:"excess_refund"`
+	NewPrincipal     money.Money `json:"new_principal"`
+	LoanState        string      `json:"loan_state"`
+}
+
 // LedgerClient executes postings against the double-entry ledger service
 type LedgerClient interface {
 	PostDisbursement(ctx context.Context, key string, customerID, merchantID string, financed, mdr, payout money.Money) error
@@ -170,6 +200,7 @@ type LedgerClient interface {
 	PostCollection(ctx context.Context, key string, customerID string, principal, interest money.Money) error
 	PostLateFee(ctx context.Context, key string, amount money.Money) error
 	PostWriteOff(ctx context.Context, key string, customerID string, amount money.Money) error
+	PostReturn(ctx context.Context, key string, customerID, merchantID string, principalReduced, excessRefund, clawback, mdrReversal money.Money) error
 }
 
 // HTTPLedgerClient calls ledger-service over HTTP
@@ -284,6 +315,34 @@ func (c *HTTPLedgerClient) PostWriteOff(ctx context.Context, key string, custome
 	})
 }
 
+func (c *HTTPLedgerClient) PostReturn(ctx context.Context, key string, customerID, merchantID string, principalReduced, excessRefund, clawback, mdrReversal money.Money) error {
+	entries := []ledger.EntryRequest{
+		{AccountType: ledger.AccountTypeMerchantClawbackReceivable, OwnerID: merchantID, Debit: clawback, Credit: 0},
+		{AccountType: ledger.AccountTypeMDRIncome, OwnerID: "platform", Debit: mdrReversal, Credit: 0},
+	}
+	if principalReduced > 0 {
+		entries = append(entries, ledger.EntryRequest{
+			AccountType: ledger.AccountTypeCustomerPrincipalReceivable,
+			OwnerID:     customerID,
+			Debit:       0,
+			Credit:      principalReduced,
+		})
+	}
+	if excessRefund > 0 {
+		entries = append(entries, ledger.EntryRequest{
+			AccountType: ledger.AccountTypeCash,
+			OwnerID:     "platform",
+			Debit:       0,
+			Credit:      excessRefund,
+		})
+	}
+	return c.doPost(ctx, ledger.PostingRequest{
+		IdempotencyKey: key,
+		Description:    "return of goods",
+		Entries:        entries,
+	})
+}
+
 // DirectLedgerClient directly calls an in-process ledger.Store (useful for testing)
 type DirectLedgerClient struct {
 	store ledger.Store
@@ -376,6 +435,36 @@ func (c *DirectLedgerClient) PostWriteOff(ctx context.Context, key string, custo
 	return err
 }
 
+func (c *DirectLedgerClient) PostReturn(ctx context.Context, key string, customerID, merchantID string, principalReduced, excessRefund, clawback, mdrReversal money.Money) error {
+	entries := []ledger.EntryRequest{
+		{AccountType: ledger.AccountTypeMerchantClawbackReceivable, OwnerID: merchantID, Debit: clawback, Credit: 0},
+		{AccountType: ledger.AccountTypeMDRIncome, OwnerID: "platform", Debit: mdrReversal, Credit: 0},
+	}
+	if principalReduced > 0 {
+		entries = append(entries, ledger.EntryRequest{
+			AccountType: ledger.AccountTypeCustomerPrincipalReceivable,
+			OwnerID:     customerID,
+			Debit:       0,
+			Credit:      principalReduced,
+		})
+	}
+	if excessRefund > 0 {
+		entries = append(entries, ledger.EntryRequest{
+			AccountType: ledger.AccountTypeCash,
+			OwnerID:     "platform",
+			Debit:       0,
+			Credit:      excessRefund,
+		})
+	}
+	req := ledger.PostingRequest{
+		IdempotencyKey: key,
+		Description:    "return of goods",
+		Entries:        entries,
+	}
+	_, _, err := c.store.RecordPosting(ctx, req)
+	return err
+}
+
 // Store abstracts lending_db persistence
 type Store interface {
 	CreateMerchant(ctx context.Context, m Merchant) error
@@ -396,6 +485,7 @@ type Store interface {
 	GetPendingFundingLoans(ctx context.Context) ([]*Loan, error)
 	GetActiveInterestFreeLoansDue(ctx context.Context, asOf time.Time) ([]*Loan, error)
 	UpdateLoanState(ctx context.Context, loanID int64, state string) error
+	UpdateLoanPrincipalAndState(ctx context.Context, loanID int64, principal money.Money, state string) error
 
 	GetCustomerExposure(ctx context.Context, customerID string) (money.Money, error)
 	LockAndCheckExposure(ctx context.Context, customerID string, additionalAmount, exposureCap money.Money) (bool, money.Money, error)
@@ -406,7 +496,12 @@ type Store interface {
 	GetDueInstallments(ctx context.Context, asOf time.Time) ([]Installment, error)
 	GetInstallmentsByLoan(ctx context.Context, loanID int64) ([]Installment, error)
 	UpdateInstallmentStatus(ctx context.Context, id int64, status string, lateFeeCharged bool) error
+	UpdateInstallments(ctx context.Context, installments []Installment) error
 	RecordPayment(ctx context.Context, p Payment) error
+
+	CreateReturn(ctx context.Context, r Return) error
+	GetReturnByReturnID(ctx context.Context, returnID string) (*Return, error)
+	GetReturnsByLoanID(ctx context.Context, loanID int64) ([]Return, error)
 
 	GetOutboxEvents(ctx context.Context, topic string) ([]OutboxEvent, error)
 	AddOutboxEvent(ctx context.Context, topic, eventKey string, payload []byte) error
@@ -926,6 +1021,86 @@ func (s *PGStore) RecordPayment(ctx context.Context, p Payment) error {
 	return err
 }
 
+func (s *PGStore) CreateReturn(ctx context.Context, r Return) error {
+	src := r.Source
+	if src == "" {
+		src = "run"
+	}
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO returns (return_id, loan_id, amount, principal_reduced, excess_refund, source, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+	`, r.ReturnID, r.LoanID, int64(r.Amount), int64(r.PrincipalReduced), int64(r.ExcessRefund), src, r.CreatedAt)
+	return err
+}
+
+func (s *PGStore) GetReturnByReturnID(ctx context.Context, returnID string) (*Return, error) {
+	row := s.pool.QueryRow(ctx, `
+		SELECT id, return_id, loan_id, amount, principal_reduced, excess_refund, source, created_at
+		FROM returns
+		WHERE return_id = $1
+	`, returnID)
+	var r Return
+	var amt, pRed, eRef int64
+	if err := row.Scan(&r.ID, &r.ReturnID, &r.LoanID, &amt, &pRed, &eRef, &r.Source, &r.CreatedAt); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	r.Amount = money.Money(amt)
+	r.PrincipalReduced = money.Money(pRed)
+	r.ExcessRefund = money.Money(eRef)
+	return &r, nil
+}
+
+func (s *PGStore) GetReturnsByLoanID(ctx context.Context, loanID int64) ([]Return, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, return_id, loan_id, amount, principal_reduced, excess_refund, source, created_at
+		FROM returns
+		WHERE loan_id = $1
+		ORDER BY id ASC
+	`, loanID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var res []Return
+	for rows.Next() {
+		var r Return
+		var amt, pRed, eRef int64
+		if err := rows.Scan(&r.ID, &r.ReturnID, &r.LoanID, &amt, &pRed, &eRef, &r.Source, &r.CreatedAt); err != nil {
+			return nil, err
+		}
+		r.Amount = money.Money(amt)
+		r.PrincipalReduced = money.Money(pRed)
+		r.ExcessRefund = money.Money(eRef)
+		res = append(res, r)
+	}
+	return res, nil
+}
+
+func (s *PGStore) UpdateLoanPrincipalAndState(ctx context.Context, loanID int64, principal money.Money, state string) error {
+	_, err := s.pool.Exec(ctx, `
+		UPDATE loans SET principal = $1, state = $2 WHERE id = $3
+	`, int64(principal), state, loanID)
+	return err
+}
+
+func (s *PGStore) UpdateInstallments(ctx context.Context, installments []Installment) error {
+	for _, inst := range installments {
+		_, err := s.pool.Exec(ctx, `
+			UPDATE installments
+			SET principal_due = $1, interest_due = $2, status = $3, late_fee_charged = $4
+			WHERE id = $5
+		`, int64(inst.PrincipalDue), int64(inst.InterestDue), inst.Status, inst.LateFeeCharged, inst.ID)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // MemStore implements in-memory Store for unit tests and crash simulation
 type MemStore struct {
 	mu           sync.Mutex
@@ -938,10 +1113,12 @@ type MemStore struct {
 	outbox       []OutboxEvent
 	installments map[int64]*Installment
 	payments     []Payment
+	returns      map[string]*Return
 	nextLoanID   int64
 	nextEventID  int64
 	nextInstID   int64
 	nextPayID    int64
+	nextReturnID int64
 }
 
 func NewMemStore() *MemStore {
@@ -953,10 +1130,12 @@ func NewMemStore() *MemStore {
 		loansByOrd:   make(map[string]*Loan),
 		exposure:     make(map[string]money.Money),
 		installments: make(map[int64]*Installment),
+		returns:      make(map[string]*Return),
 		nextLoanID:   1,
 		nextEventID:  1,
 		nextInstID:   1,
 		nextPayID:    1,
+		nextReturnID: 1,
 	}
 }
 
@@ -1274,6 +1453,68 @@ func (m *MemStore) RecordPayment(_ context.Context, p Payment) error {
 	return nil
 }
 
+func (m *MemStore) CreateReturn(_ context.Context, r Return) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rCopy := r
+	rCopy.ID = m.nextReturnID
+	m.nextReturnID++
+	m.returns[r.ReturnID] = &rCopy
+	return nil
+}
+
+func (m *MemStore) GetReturnByReturnID(_ context.Context, returnID string) (*Return, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r, ok := m.returns[returnID]
+	if !ok {
+		return nil, nil
+	}
+	rCopy := *r
+	return &rCopy, nil
+}
+
+func (m *MemStore) GetReturnsByLoanID(_ context.Context, loanID int64) ([]Return, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var res []Return
+	for _, r := range m.returns {
+		if r.LoanID == loanID {
+			res = append(res, *r)
+		}
+	}
+	sort.Slice(res, func(i, j int) bool {
+		return res[i].ID < res[j].ID
+	})
+	return res, nil
+}
+
+func (m *MemStore) UpdateLoanPrincipalAndState(_ context.Context, loanID int64, principal money.Money, state string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	l, ok := m.loans[loanID]
+	if !ok {
+		return ErrLoanNotFound
+	}
+	l.Principal = principal
+	l.State = state
+	return nil
+}
+
+func (m *MemStore) UpdateInstallments(_ context.Context, installments []Installment) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, inst := range installments {
+		if existing, ok := m.installments[inst.ID]; ok {
+			existing.PrincipalDue = inst.PrincipalDue
+			existing.InterestDue = inst.InterestDue
+			existing.Status = inst.Status
+			existing.LateFeeCharged = inst.LateFeeCharged
+		}
+	}
+	return nil
+}
+
 // Service manages orders, offers, loans, exposure lock, and the funding saga
 type Service struct {
 	store        Store
@@ -1518,6 +1759,7 @@ func (s *Service) Routes() http.Handler {
 	mux.HandleFunc("GET /v1/loans/{loan_id}", s.handleGetLoan)
 	mux.HandleFunc("GET /v1/exposure/{customer_id}", s.handleGetExposure)
 	mux.HandleFunc("POST /v1/loans/recover", s.handleRecoverLoans)
+	mux.HandleFunc("POST /v1/loans/{loan_id}/returns", s.handleProcessReturn)
 	return mux
 }
 
@@ -1658,6 +1900,235 @@ func (s *Service) handleRecoverLoans(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"recovered_count": recovered})
+}
+
+// ProcessReturn handles return of goods per Spec Section 2.7:
+//   - During interest-free period: reduce outstanding principal by amount. Full return cancels loan with zero interest.
+//   - After conversion: reduce outstanding principal by amount and regenerate remaining schedule at same rate over remaining tenor.
+//   - If amount exceeds outstanding principal, excess is refunded to customer.
+//   - Merchant payable and MDR reversals split so paise sum exactly:
+//     mdr_reversal = round(R * MDR / 10000), clawback = R - mdr_reversal.
+//   - Ledger postings:
+//     Dr merchant_clawback_receivable (clawback)
+//     Dr mdr_income (mdr_reversal)
+//     Cr customer_principal_receivable (P)
+//     Cr cash (E)
+//   - Idempotent on return_id via Postgres unique constraint and storage lookup.
+func (s *Service) ProcessReturn(ctx context.Context, loanID int64, req ProcessReturnRequest) (*ProcessReturnResponse, error) {
+	if strings.TrimSpace(req.ReturnID) == "" {
+		return nil, errors.New("return_id cannot be empty")
+	}
+	if req.Amount <= 0 {
+		return nil, errors.New("return amount must be positive")
+	}
+
+	// Idempotency check: if return already processed
+	existing, err := s.store.GetReturnByReturnID(ctx, req.ReturnID)
+	if err != nil {
+		return nil, fmt.Errorf("check return: %w", err)
+	}
+	if existing != nil {
+		loan, err := s.store.GetLoan(ctx, existing.LoanID)
+		if err != nil {
+			return nil, fmt.Errorf("get loan for return: %w", err)
+		}
+		return &ProcessReturnResponse{
+			ReturnID:         existing.ReturnID,
+			LoanID:           existing.LoanID,
+			Amount:           existing.Amount,
+			PrincipalReduced: existing.PrincipalReduced,
+			ExcessRefund:     existing.ExcessRefund,
+			NewPrincipal:     loan.Principal,
+			LoanState:        loan.State,
+		}, nil
+	}
+
+	loan, err := s.store.GetLoan(ctx, loanID)
+	if err != nil {
+		return nil, err
+	}
+	if loan.State == StateCancelled || loan.State == StateDefaulted {
+		return nil, fmt.Errorf("loan is in state %s and cannot accept returns", loan.State)
+	}
+
+	R := req.Amount
+
+	// Determine current outstanding principal
+	var pCurr money.Money
+	var unpaidInsts []Installment
+
+	if loan.State == StateActiveInterestFree {
+		pCurr = loan.Principal
+	} else {
+		allInsts, err := s.store.GetInstallmentsByLoan(ctx, loan.ID)
+		if err != nil {
+			return nil, fmt.Errorf("get installments: %w", err)
+		}
+		for _, in := range allInsts {
+			if in.Status != InstallmentPaid && in.Status != InstallmentDefaulted {
+				unpaidInsts = append(unpaidInsts, in)
+				pCurr += in.PrincipalDue
+			}
+		}
+	}
+
+	// Compute principal reduction P and excess refund E
+	var P, E money.Money
+	if R <= pCurr {
+		P = R
+		E = 0
+	} else {
+		P = pCurr
+		E = R - pCurr
+	}
+
+	// Merchant clawback and MDR reversal (Spec Section 2.7 & 2.8: default 400 bps / 4%)
+	mdrReversal, clawback, err := money.ComputeMDR(R, 400)
+	if err != nil {
+		return nil, fmt.Errorf("compute mdr reversal: %w", err)
+	}
+
+	// Post return to ledger (Spec Section 8)
+	ledgerKey := fmt.Sprintf("loan_%d:return_%s", loan.ID, req.ReturnID)
+	err = s.ledgerClient.PostReturn(ctx, ledgerKey, loan.CustomerID, loan.MerchantID, P, E, clawback, mdrReversal)
+	if err != nil {
+		return nil, fmt.Errorf("ledger return posting failed: %w", err)
+	}
+
+	now := s.clock.Now(ctx)
+
+	// Save return record
+	ret := Return{
+		ReturnID:         req.ReturnID,
+		LoanID:           loan.ID,
+		Amount:           R,
+		PrincipalReduced: P,
+		ExcessRefund:     E,
+		Source:           "run",
+		CreatedAt:        now,
+	}
+	if err := s.store.CreateReturn(ctx, ret); err != nil {
+		return nil, fmt.Errorf("save return: %w", err)
+	}
+
+	// Reduce exposure
+	if P > 0 {
+		_ = s.store.ReduceExposure(ctx, loan.CustomerID, P)
+	}
+
+	newPrincipal := money.Money(0)
+	newState := loan.State
+
+	if loan.State == StateActiveInterestFree {
+		newPrincipal = loan.Principal - P
+		if newPrincipal == 0 {
+			newState = StateCancelled
+			cancelPayload, _ := json.Marshal(map[string]any{
+				"event":     "loan.cancelled",
+				"loan_id":   loan.ID,
+				"return_id": req.ReturnID,
+				"amount":    R,
+				"as_of":     now,
+			})
+			_ = s.store.AddOutboxEvent(ctx, "loan.events", fmt.Sprintf("%d", loan.ID), cancelPayload)
+		} else {
+			returnPayload, _ := json.Marshal(map[string]any{
+				"event":         "loan.returned",
+				"loan_id":       loan.ID,
+				"return_id":     req.ReturnID,
+				"amount":        R,
+				"new_principal": newPrincipal,
+				"as_of":         now,
+			})
+			_ = s.store.AddOutboxEvent(ctx, "loan.events", fmt.Sprintf("%d", loan.ID), returnPayload)
+		}
+		_ = s.store.UpdateLoanPrincipalAndState(ctx, loan.ID, newPrincipal, newState)
+	} else {
+		// Converted loan with installments
+		newPrincipal = pCurr - P
+		if newPrincipal == 0 {
+			newState = StateClosed
+			for i := range unpaidInsts {
+				unpaidInsts[i].Status = InstallmentPaid
+			}
+			_ = s.store.UpdateInstallments(ctx, unpaidInsts)
+			_ = s.store.UpdateLoanPrincipalAndState(ctx, loan.ID, 0, newState)
+
+			closePayload, _ := json.Marshal(map[string]any{
+				"event":     "loan.closed",
+				"loan_id":   loan.ID,
+				"return_id": req.ReturnID,
+				"reason":    "paid_via_return",
+				"as_of":     now,
+			})
+			_ = s.store.AddOutboxEvent(ctx, "loan.events", fmt.Sprintf("%d", loan.ID), closePayload)
+		} else {
+			// Regenerate schedule over remaining tenor (len(unpaidInsts)) at loan.AnnualRateBps
+			K := len(unpaidInsts)
+			startDate := unpaidInsts[0].DueDate.AddDate(0, -1, 0)
+			// Catch-up interest already billed is preserved (not refunded)
+			cuInterest := money.Money(0)
+			if unpaidInsts[0].Seq == 1 && loan.FreeDays > 0 {
+				cuInterest = ComputeCatchUpInterest(loan.Principal, loan.AnnualRateBps, loan.FreeDays)
+			}
+			sched, err := money.GenerateSchedule(newPrincipal, loan.AnnualRateBps, K, startDate, cuInterest)
+			if err == nil && len(sched.Installments) == K {
+				for i := range unpaidInsts {
+					unpaidInsts[i].PrincipalDue = sched.Installments[i].PrincipalDue
+					unpaidInsts[i].InterestDue = sched.Installments[i].InterestDue + sched.Installments[i].CatchUpInterest
+				}
+				_ = s.store.UpdateInstallments(ctx, unpaidInsts)
+			}
+			_ = s.store.UpdateLoanPrincipalAndState(ctx, loan.ID, newPrincipal, newState)
+
+			retPayload, _ := json.Marshal(map[string]any{
+				"event":         "loan.returned",
+				"loan_id":       loan.ID,
+				"return_id":     req.ReturnID,
+				"amount":        R,
+				"new_principal": newPrincipal,
+				"as_of":         now,
+			})
+			_ = s.store.AddOutboxEvent(ctx, "loan.events", fmt.Sprintf("%d", loan.ID), retPayload)
+		}
+	}
+
+	return &ProcessReturnResponse{
+		ReturnID:         req.ReturnID,
+		LoanID:           loan.ID,
+		Amount:           R,
+		PrincipalReduced: P,
+		ExcessRefund:     E,
+		NewPrincipal:     newPrincipal,
+		LoanState:        newState,
+	}, nil
+}
+
+func (s *Service) handleProcessReturn(w http.ResponseWriter, r *http.Request) {
+	loanIDStr := r.PathValue("loan_id")
+	loanID, err := strconv.ParseInt(loanIDStr, 10, 64)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid loan_id"})
+		return
+	}
+
+	var req ProcessReturnRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body: " + err.Error()})
+		return
+	}
+
+	resp, err := s.ProcessReturn(r.Context(), loanID, req)
+	if err != nil {
+		if errors.Is(err, ErrLoanNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "loan not found"})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func writeJSON(w http.ResponseWriter, status int, data any) {

@@ -57,17 +57,23 @@ migrate: ## Run database migrations
 		echo "identity_db not currently reachable; migration file prepared at migrations/identity/001_init.sql"; \
 	fi
 
-seed: ## Seed all databases
-	@echo "TODO: seed (Phase 9)"
+SEED ?= 42
+PEOPLE ?= 50000
+RETURNING ?= 20000
+DATA_DIR ?= data
+
+seed: ## Seed all databases and generate customer profiles & shop behavior
+	@mkdir -p $(DATA_DIR)
+	go run ./cmd/seed --seed $(SEED) --shops $(SHOPS) --people $(PEOPLE) --returning-customers $(RETURNING) --data-dir $(DATA_DIR)
 
 snapshot: ## Dump all five databases to ./snapshots
-	@echo "TODO: snapshot (Phase 9)"
+	@./scripts/db_tools.sh snapshot
 
 restore: ## Restore the seeded baseline
-	@echo "TODO: restore (Phase 9)"
+	@./scripts/db_tools.sh restore
 
 reset-run: ## Delete rows with source='run', keep seed data
-	@echo "TODO: reset-run (Phase 9)"
+	@./scripts/db_tools.sh reset-run
 
 ## ---- Testing and verification ----
 
@@ -80,13 +86,20 @@ fmt: ## Run gofmt on all Go files
 lint: ## Run go vet
 	go vet ./...
 
-verify: ## Run the verifier
-	@echo "TODO: verifier (Phase 10)"
+DURATION ?= 10s
+RATE ?= 50
 
-## ---- Load testing ----
+verify: ## Run the verifier
+	go run ./cmd/verifier
+
+## ---- Load testing and Operations ----
 
 loadtest: ## Run the load generator
-	@echo "TODO: loadtest (Phase 10)"
+	go run ./cmd/loadgen --shops $(SHOPS) --duration $(DURATION) --rate $(RATE) --seed $(SEED)
+
+dashboard: ## Run the ops-api dashboard server locally
+	go run ./cmd/ops-api --port 8080 --static-dir web/ops --report-dir reports
+
 
 ## ---- Simulated clock (Phase 7+) ----
 

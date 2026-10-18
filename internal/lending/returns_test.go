@@ -1,0 +1,415 @@
+package lending_test
+
+import (
+	"context"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/ricky16x/deferra/internal/lending"
+	"github.com/ricky16x/deferra/internal/money"
+	"github.com/ricky16x/deferra/internal/simclock"
+)
+
+type recordingLedgerClient struct {
+	returnCalls []returnCall
+}
+
+type returnCall struct {
+	key              string
+	customerID       string
+	merchantID       string
+	principalReduced money.Money
+	excessRefund     money.Money
+	clawback         money.Money
+	mdrReversal      money.Money
+}
+
+func (r *recordingLedgerClient) PostDisbursement(ctx context.Context, key, customerID, merchantID string, financed, payout, mdr money.Money) error {
+	return nil
+}
+
+func (r *recordingLedgerClient) PostCollection(ctx context.Context, key, customerID string, principal, interest money.Money) error {
+	return nil
+}
+
+func (r *recordingLedgerClient) PostPrincipalRepayment(ctx context.Context, key, customerID string, amount money.Money) error {
+	return nil
+}
+
+func (r *recordingLedgerClient) PostInterestCollection(ctx context.Context, key, customerID string, interest money.Money) error {
+	return nil
+}
+
+func (r *recordingLedgerClient) PostLateFee(ctx context.Context, key string, fee money.Money) error {
+	return nil
+}
+
+func (r *recordingLedgerClient) PostWriteOff(ctx context.Context, key, customerID string, principal money.Money) error {
+	return nil
+}
+
+func (r *recordingLedgerClient) PostReturn(ctx context.Context, key, customerID, merchantID string, principalReduced, excessRefund, clawback, mdrReversal money.Money) error {
+	r.returnCalls = append(r.returnCalls, returnCall{
+		key:              key,
+		customerID:       customerID,
+		merchantID:       merchantID,
+		principalReduced: principalReduced,
+		excessRefund:     excessRefund,
+		clawback:         clawback,
+		mdrReversal:      mdrReversal,
+	})
+	return nil
+}
+
+func setupReturnService(t *testing.T) (*lending.Service, lending.Store, *recordingLedgerClient, simclock.Clock) {
+	t.Helper()
+	store := lending.NewMemStore()
+	ledger := &recordingLedgerClient{}
+	clock := simclock.NewFixedClock(time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC))
+	svc := lending.NewService(store, ledger, clock)
+	return svc, store, ledger, clock
+}
+
+func createTestLoan(t *testing.T, store lending.Store, state string, principal money.Money) *lending.Loan {
+	t.Helper()
+	ctx := context.Background()
+
+	_ = store.CreateMerchant(ctx, lending.Merchant{
+		ID:     "merch_test_1",
+		Name:   "Test Electronics",
+		Secret: "secret_123",
+	})
+
+	_ = store.CreateOrder(ctx, lending.Order{
+		OrderID:    "ord_return_1",
+		MerchantID: "merch_test_1",
+		CustomerID: "cust_return_1",
+		Amount:     principal,
+		Status:     lending.OrderStatusFunded,
+	})
+
+	_ = store.CreateOffer(ctx, lending.Offer{
+		ID:         "off_return_1",
+		OrderID:    "ord_return_1",
+		DecisionID: 101,
+		Status:     lending.OfferStatusAccepted,
+	})
+
+	disbursed := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	loan := lending.Loan{
+		OrderID:       "ord_return_1",
+		CustomerID:    "cust_return_1",
+		MerchantID:    "merch_test_1",
+		Principal:     principal,
+		Tier:          2,
+		FreeDays:      45,
+		FreeEndDate:   time.Date(2026, 11, 15, 0, 0, 0, 0, time.UTC),
+		AnnualRateBps: 3600, // 36%
+		TenorMonths:   3,
+		State:         lending.StatePendingFunding,
+		DisbursedAt:   &disbursed,
+	}
+	created, err := store.CreatePendingLoan(ctx, loan)
+	if err != nil {
+		t.Fatalf("failed to create pending loan: %v", err)
+	}
+
+	_ = store.UpdateLoanPrincipalAndState(ctx, created.ID, principal, state)
+	created.State = state
+
+	_ = store.CommitExposureIncrease(ctx, "cust_return_1", principal)
+
+	return created
+}
+
+// TestReturnDuringInterestFree_FullReturn verifies:
+// Full return cancels the loan with zero interest and reduces exposure to zero.
+func TestReturnDuringInterestFree_FullReturn(t *testing.T) {
+	svc, store, ledger, _ := setupReturnService(t)
+	ctx := context.Background()
+
+	loan := createTestLoan(t, store, lending.StateActiveInterestFree, money.FromPaise(1200000)) // Rs 12,000
+
+	resp, err := svc.ProcessReturn(ctx, loan.ID, lending.ProcessReturnRequest{
+		ReturnID: "ret_full_free_1",
+		Amount:   money.FromPaise(1200000),
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if resp.LoanState != lending.StateCancelled {
+		t.Errorf("expected state CANCELLED, got %s", resp.LoanState)
+	}
+	if resp.NewPrincipal != 0 {
+		t.Errorf("expected new principal 0, got %d", resp.NewPrincipal)
+	}
+	if resp.PrincipalReduced != money.FromPaise(1200000) {
+		t.Errorf("expected principal reduced 1200000, got %d", resp.PrincipalReduced)
+	}
+	if resp.ExcessRefund != 0 {
+		t.Errorf("expected excess refund 0, got %d", resp.ExcessRefund)
+	}
+
+	// Verify ledger posting balances:
+	// R = 12,000
+	// MDR = 4% -> 480
+	// Clawback = 11,520
+	// P = 12,000, E = 0
+	if len(ledger.returnCalls) != 1 {
+		t.Fatalf("expected 1 ledger return call, got %d", len(ledger.returnCalls))
+	}
+	c := ledger.returnCalls[0]
+	if c.mdrReversal != money.FromPaise(48000) {
+		t.Errorf("expected mdrReversal 48000, got %d", c.mdrReversal)
+	}
+	if c.clawback != money.FromPaise(1152000) {
+		t.Errorf("expected clawback 1152000, got %d", c.clawback)
+	}
+	if c.clawback+c.mdrReversal != c.principalReduced+c.excessRefund {
+		t.Errorf("ledger posting does not balance: debits %d != credits %d", c.clawback+c.mdrReversal, c.principalReduced+c.excessRefund)
+	}
+
+	// Verify loan cancelled outbox event
+	events, _ := store.GetOutboxEvents(ctx, "loan.events")
+	foundCancel := false
+	for _, e := range events {
+		if fmt.Sprintf("%d", loan.ID) == e.EventKey {
+			foundCancel = true
+		}
+	}
+	if !foundCancel {
+		t.Errorf("expected loan.events outbox event for cancelled loan")
+	}
+}
+
+// TestReturnDuringInterestFree_PartialReturn verifies:
+// Partial return reduces outstanding principal so interest accrues on lower balance from then on.
+func TestReturnDuringInterestFree_PartialReturn(t *testing.T) {
+	svc, store, ledger, _ := setupReturnService(t)
+	ctx := context.Background()
+
+	loan := createTestLoan(t, store, lending.StateActiveInterestFree, money.FromPaise(1000000)) // Rs 10,000
+
+	resp, err := svc.ProcessReturn(ctx, loan.ID, lending.ProcessReturnRequest{
+		ReturnID: "ret_part_free_1",
+		Amount:   money.FromPaise(400000), // Rs 4,000 return
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if resp.LoanState != lending.StateActiveInterestFree {
+		t.Errorf("expected state ACTIVE_INTEREST_FREE, got %s", resp.LoanState)
+	}
+	if resp.NewPrincipal != money.FromPaise(600000) {
+		t.Errorf("expected new principal 600000, got %d", resp.NewPrincipal)
+	}
+	if resp.PrincipalReduced != money.FromPaise(400000) {
+		t.Errorf("expected principal reduced 400000, got %d", resp.PrincipalReduced)
+	}
+
+	// Verify updated loan in store
+	updated, err := store.GetLoan(ctx, loan.ID)
+	if err != nil {
+		t.Fatalf("failed to get updated loan: %v", err)
+	}
+	if updated.Principal != money.FromPaise(600000) {
+		t.Errorf("stored principal not updated: want 600000, got %d", updated.Principal)
+	}
+
+	// Check ledger split: 4000 * 4% = 160, clawback = 3840
+	c := ledger.returnCalls[0]
+	if c.mdrReversal != money.FromPaise(16000) {
+		t.Errorf("expected mdrReversal 16000, got %d", c.mdrReversal)
+	}
+	if c.clawback != money.FromPaise(384000) {
+		t.Errorf("expected clawback 384000, got %d", c.clawback)
+	}
+	if c.clawback+c.mdrReversal != c.principalReduced+c.excessRefund {
+		t.Errorf("ledger posting unbalanced")
+	}
+}
+
+// TestReturnAfterConversion_PartialWithScheduleRegeneration verifies:
+// Schedule is regenerated over remaining tenor at same annual rate, preserving catch-up interest.
+func TestReturnAfterConversion_PartialWithScheduleRegeneration(t *testing.T) {
+	svc, store, ledger, _ := setupReturnService(t)
+	ctx := context.Background()
+
+	loan := createTestLoan(t, store, lending.StateActiveEMI, money.FromPaise(1200000))
+
+	// Create 3 installments: each with 4,000 principal due + interest
+	insts := []lending.Installment{
+		{
+			LoanID:       loan.ID,
+			Seq:          1,
+			DueDate:      time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+			PrincipalDue: money.FromPaise(400000),
+			InterestDue:  money.FromPaise(45000), // includes catch-up
+			Status:       lending.InstallmentScheduled,
+		},
+		{
+			LoanID:       loan.ID,
+			Seq:          2,
+			DueDate:      time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC),
+			PrincipalDue: money.FromPaise(400000),
+			InterestDue:  money.FromPaise(20000),
+			Status:       lending.InstallmentScheduled,
+		},
+		{
+			LoanID:       loan.ID,
+			Seq:          3,
+			DueDate:      time.Date(2027, 2, 1, 0, 0, 0, 0, time.UTC),
+			PrincipalDue: money.FromPaise(400000),
+			InterestDue:  money.FromPaise(10000),
+			Status:       lending.InstallmentScheduled,
+		},
+	}
+	_ = store.CreateInstallments(ctx, insts)
+
+	// Return Rs 6,000 (reduces outstanding principal from 12,000 to 6,000)
+	resp, err := svc.ProcessReturn(ctx, loan.ID, lending.ProcessReturnRequest{
+		ReturnID: "ret_conv_part_1",
+		Amount:   money.FromPaise(600000),
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if resp.LoanState != lending.StateActiveEMI {
+		t.Errorf("expected state ACTIVE_EMI, got %s", resp.LoanState)
+	}
+	if resp.NewPrincipal != money.FromPaise(600000) {
+		t.Errorf("expected new principal 600000, got %d", resp.NewPrincipal)
+	}
+
+	// Verify updated installments in store
+	updatedInsts, err := store.GetInstallmentsByLoan(ctx, loan.ID)
+	if err != nil {
+		t.Fatalf("failed to get installments: %v", err)
+	}
+	var totalPrincipal money.Money
+	for _, in := range updatedInsts {
+		totalPrincipal += in.PrincipalDue
+	}
+	if totalPrincipal != money.FromPaise(600000) {
+		t.Errorf("expected regenerated principal parts to sum exactly to 600000, got %d", totalPrincipal)
+	}
+
+	// Debits and credits balance in ledger
+	c := ledger.returnCalls[0]
+	if c.clawback+c.mdrReversal != c.principalReduced+c.excessRefund {
+		t.Errorf("ledger out of balance")
+	}
+}
+
+// TestReturnAfterConversion_ExcessRefund verifies:
+// Return amount exceeding outstanding principal refunds the excess to the customer.
+func TestReturnAfterConversion_ExcessRefund(t *testing.T) {
+	svc, store, ledger, _ := setupReturnService(t)
+	ctx := context.Background()
+
+	loan := createTestLoan(t, store, lending.StateActiveEMI, money.FromPaise(1000000))
+
+	// Customer already paid 1st and 2nd installments, only 1 unpaid installment of Rs 3,000 remains
+	insts := []lending.Installment{
+		{
+			LoanID:       loan.ID,
+			Seq:          1,
+			DueDate:      time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+			PrincipalDue: money.FromPaise(350000),
+			Status:       lending.InstallmentPaid,
+		},
+		{
+			LoanID:       loan.ID,
+			Seq:          2,
+			DueDate:      time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC),
+			PrincipalDue: money.FromPaise(350000),
+			Status:       lending.InstallmentPaid,
+		},
+		{
+			LoanID:       loan.ID,
+			Seq:          3,
+			DueDate:      time.Date(2027, 2, 1, 0, 0, 0, 0, time.UTC),
+			PrincipalDue: money.FromPaise(300000),
+			Status:       lending.InstallmentScheduled,
+		},
+	}
+	_ = store.CreateInstallments(ctx, insts)
+
+	// Return is for full original order of Rs 10,000.
+	// Current outstanding principal is only 3,000.
+	// P = 3,000, E = 7,000 excess refund to customer.
+	resp, err := svc.ProcessReturn(ctx, loan.ID, lending.ProcessReturnRequest{
+		ReturnID: "ret_excess_1",
+		Amount:   money.FromPaise(1000000),
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if resp.LoanState != lending.StateClosed {
+		t.Errorf("expected loan state CLOSED, got %s", resp.LoanState)
+	}
+	if resp.PrincipalReduced != money.FromPaise(300000) {
+		t.Errorf("expected principal reduced 300000, got %d", resp.PrincipalReduced)
+	}
+	if resp.ExcessRefund != money.FromPaise(700000) {
+		t.Errorf("expected excess refund 700000, got %d", resp.ExcessRefund)
+	}
+
+	// Ledger check:
+	// R = 10,000 -> MDR reversal = 400, Clawback = 9,600
+	// P = 3,000 (Cr customer_principal_receivable)
+	// E = 7,000 (Cr cash)
+	// Total Dr = 9,600 + 400 = 10,000. Total Cr = 3,000 + 7,000 = 10,000.
+	c := ledger.returnCalls[0]
+	if c.clawback != money.FromPaise(960000) {
+		t.Errorf("clawback: want 960000, got %d", c.clawback)
+	}
+	if c.mdrReversal != money.FromPaise(40000) {
+		t.Errorf("mdrReversal: want 40000, got %d", c.mdrReversal)
+	}
+	if c.excessRefund != money.FromPaise(700000) {
+		t.Errorf("excessRefund: want 700000, got %d", c.excessRefund)
+	}
+	if c.clawback+c.mdrReversal != c.principalReduced+c.excessRefund {
+		t.Errorf("unbalanced ledger posting")
+	}
+}
+
+// TestReturnIdempotency verifies:
+// Re-submitting the same return_id returns the existing response and does not apply duplicate reductions.
+func TestReturnIdempotency(t *testing.T) {
+	svc, store, ledger, _ := setupReturnService(t)
+	ctx := context.Background()
+
+	loan := createTestLoan(t, store, lending.StateActiveInterestFree, money.FromPaise(1000000))
+
+	req := lending.ProcessReturnRequest{
+		ReturnID: "ret_idem_1",
+		Amount:   money.FromPaise(300000),
+	}
+
+	resp1, err := svc.ProcessReturn(ctx, loan.ID, req)
+	if err != nil {
+		t.Fatalf("first call failed: %v", err)
+	}
+
+	resp2, err := svc.ProcessReturn(ctx, loan.ID, req)
+	if err != nil {
+		t.Fatalf("second call failed: %v", err)
+	}
+
+	if resp1.ReturnID != resp2.ReturnID {
+		t.Errorf("return IDs mismatch: %s != %s", resp1.ReturnID, resp2.ReturnID)
+	}
+	if resp1.NewPrincipal != resp2.NewPrincipal {
+		t.Errorf("new principal mismatch: %d != %d", resp1.NewPrincipal, resp2.NewPrincipal)
+	}
+	if len(ledger.returnCalls) != 1 {
+		t.Errorf("expected exactly 1 ledger posting on idempotent retry, got %d", len(ledger.returnCalls))
+	}
+}

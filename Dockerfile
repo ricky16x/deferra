@@ -19,6 +19,7 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
 FROM gcr.io/distroless/static-debian12:nonroot
 
 COPY --from=builder /app /app
+COPY --from=builder /src/web /web
 
 USER 65532:65532
 ENTRYPOINT ["/app"]

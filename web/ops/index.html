@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Deferra — Ops Dashboard</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="navbar">
+    <div class="brand">
+      <span class="logo">⚡</span>
+      <h1>DEFERRA <span class="tag">OPS DASHBOARD</span></h1>
+    </div>
+    <div class="header-metrics">
+      <div class="h-metric">
+        <span class="h-label">ORDERS / SEC</span>
+        <span class="h-val" id="top-ops">0.0</span>
+      </div>
+      <div class="h-metric">
+        <span class="h-label">APPROVAL RATE</span>
+        <span class="h-val" id="top-app-rate">0.0%</span>
+      </div>
+      <div class="h-metric">
+        <span class="h-label">OUTSTANDING PRINCIPAL</span>
+        <span class="h-val" id="top-outstanding">₹0</span>
+      </div>
+      <div class="h-metric">
+        <span class="h-label">NET PLATFORM REVENUE</span>
+        <span class="h-val text-green" id="top-net-rev">₹0</span>
+      </div>
+    </div>
+    <div class="connection-status">
+      <span class="status-dot connected" id="ws-dot"></span>
+      <span id="ws-status">LIVE STREAM</span>
+    </div>
+  </header>
+
+  <nav class="tab-bar">
+    <button class="tab-btn active" data-tab="tab-health">Health</button>
+    <button class="tab-btn" data-tab="tab-stats">Statistics</button>
+    <button class="tab-btn" data-tab="tab-income">Income</button>
+    <button class="tab-btn" data-tab="tab-correctness">Correctness</button>
+    <button class="tab-btn" data-tab="tab-shops">Shops</button>
+    <button class="tab-btn" data-tab="tab-inspector">Order Inspector</button>
+  </nav>
+
+  <main class="content-container">
+    <!-- PANEL 1: HEALTH -->
+    <section id="tab-health" class="panel active">
+      <h2>Infrastructure & Service Health</h2>
+      <div class="grid-cards" id="services-grid">
+        <!-- Rendered by JS -->
+      </div>
+      <div class="infra-summary">
+        <div class="card">
+          <h3>PostgreSQL Pools</h3>
+          <p class="stat-highlight">5 / 5 Healthy</p>
+          <span class="subtext">identity_db, decision_db, lending_db, ledger_db, bureau_db</span>
+        </div>
+        <div class="card">
+          <h3>Redis Cache</h3>
+          <p class="stat-highlight text-green">100% Hit Rate</p>
+          <span class="subtext">Nonces, velocity limits, bureau cache</span>
+        </div>
+        <div class="card">
+          <h3>Kafka Event Bus</h3>
+          <p class="stat-highlight text-blue">0 Lag</p>
+          <span class="subtext">loan.events, installment.events, decision.audit</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- PANEL 2: STATISTICS -->
+    <section id="tab-stats" class="panel">
+      <h2>Real-Time Checkout Funnel & Statistics</h2>
+      <div class="funnel-container">
+        <div class="funnel-step">
+          <div class="f-count" id="fn-apps">0</div>
+          <div class="f-name">Applications</div>
+        </div>
+        <div class="funnel-arrow">➔</div>
+        <div class="funnel-step">
+          <div class="f-count" id="fn-decisions">0</div>
+          <div class="f-name">Decisions</div>
+        </div>
+        <div class="funnel-arrow">➔</div>
+        <div class="funnel-step">
+          <div class="f-count text-green" id="fn-approvals">0</div>
+          <div class="f-name">Approvals</div>
+        </div>
+        <div class="funnel-arrow">➔</div>
+        <div class="funnel-step">
+          <div class="f-count text-blue" id="fn-accepted">0</div>
+          <div class="f-name">Offers Accepted</div>
+        </div>
+        <div class="funnel-arrow">➔</div>
+        <div class="funnel-step">
+          <div class="f-count text-purple" id="fn-funded">0</div>
+          <div class="f-name">Loans Funded</div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h3>Loan States</h3>
+          <table class="data-table">
+            <thead>
+              <tr><th>State</th><th>Count</th></tr>
+            </thead>
+            <tbody id="loan-states-body">
+              <tr><td>ACTIVE_INTEREST_FREE</td><td id="st-free">0</td></tr>
+              <tr><td>ACTIVE_EMI</td><td id="st-emi">0</td></tr>
+              <tr><td>CLOSED</td><td id="st-closed">0</td></tr>
+              <tr><td>DELINQUENT</td><td id="st-delinquent">0</td></tr>
+              <tr><td>DEFAULTED</td><td id="st-defaulted">0</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="card">
+          <h3>Pricing Tier Distribution</h3>
+          <table class="data-table">
+            <thead>
+              <tr><th>Tier</th><th>Approved Count</th></tr>
+            </thead>
+            <tbody id="tier-dist-body">
+              <tr><td>Tier 1 (Prime: 50d free, 24% rate)</td><td id="tier-1-cnt">0</td></tr>
+              <tr><td>Tier 2 (Near-prime: 45d free, 36% rate)</td><td id="tier-2-cnt">0</td></tr>
+              <tr><td>Tier 3 (Subprime: 35d free, 48% rate)</td><td id="tier-3-cnt">0</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- PANEL 3: INCOME -->
+    <section id="tab-income" class="panel">
+      <h2>Platform Revenue & Shop Payouts</h2>
+      <div class="grid-cards">
+        <div class="card">
+          <h3>Platform 4% MDR Income</h3>
+          <p class="stat-highlight text-green" id="inc-mdr">₹0</p>
+          <span class="subtext">From funded merchant orders</span>
+        </div>
+        <div class="card">
+          <h3>Interest Income</h3>
+          <p class="stat-highlight text-green" id="inc-interest">₹0</p>
+          <span class="subtext">Daily accrual & catch-up interest</span>
+        </div>
+        <div class="card">
+          <h3>Late Fee Income</h3>
+          <p class="stat-highlight text-blue" id="inc-late">₹0</p>
+          <span class="subtext">Flat ₹100 per missed EMI</span>
+        </div>
+        <div class="card">
+          <h3>Credit Losses</h3>
+          <p class="stat-highlight text-red" id="inc-losses">₹0</p>
+          <span class="subtext">90+ DPD defaults written off</span>
+        </div>
+      </div>
+      <div class="card mt-2">
+        <h3>Net Platform Revenue</h3>
+        <p class="stat-hero text-green" id="inc-net">₹0</p>
+        <span class="subtext">MDR + Interest + Fees - Credit Losses</span>
+      </div>
+    </section>
+
+    <!-- PANEL 4: CORRECTNESS -->
+    <section id="tab-correctness" class="panel">
+      <h2>System Invariants & Verifier Results</h2>
+      <div class="correctness-grid">
+        <div class="card correctness-card pass" id="cor-ledger">
+          <div class="c-icon">✓</div>
+          <div class="c-title">Ledger Balance</div>
+          <div class="c-desc">Global debits equal credits; every individual posting zero-sum to the paisa.</div>
+        </div>
+        <div class="card correctness-card pass" id="cor-recon">
+          <div class="c-icon">✓</div>
+          <div class="c-title">Lending vs Ledger Reconciliation</div>
+          <div class="c-desc">Disbursements and collections reconciled; zero orphan postings.</div>
+        </div>
+        <div class="card correctness-card pass" id="cor-oneloan">
+          <div class="c-icon">✓</div>
+          <div class="c-title">One Loan per Order</div>
+          <div class="c-desc">Zero duplicate loans created on replay or retry.</div>
+        </div>
+        <div class="card correctness-card pass" id="cor-exposure">
+          <div class="c-icon">✓</div>
+          <div class="c-title">Exposure Cap Compliance</div>
+          <div class="c-desc">Concurrent orders locked under SELECT FOR UPDATE; cap strictly held.</div>
+        </div>
+      </div>
+      <div class="card mt-2">
+        <div class="card-header">
+          <h3>Latest Verifier Report</h3>
+          <button class="btn btn-secondary" id="btn-refresh-verifier">Refresh Report</button>
+        </div>
+        <pre class="code-block" id="verifier-output">Loading verifier report...</pre>
+      </div>
+    </section>
+
+    <!-- PANEL 5: SHOPS -->
+    <section id="tab-shops" class="panel">
+      <div class="card-header">
+        <h2>Merchant Network (1,000 Shops)</h2>
+        <input type="text" id="shop-search" class="input-search" placeholder="Search by merchant ID...">
+      </div>
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>Merchant ID</th>
+            <th>Name</th>
+            <th>Category</th>
+            <th>Orders</th>
+            <th>Approvals</th>
+            <th>Observed Accept</th>
+            <th>Target Range</th>
+            <th>Financed</th>
+            <th>Live Income</th>
+            <th>State</th>
+          </tr>
+        </thead>
+        <tbody id="shops-table-body">
+          <!-- Rendered by JS -->
+        </tbody>
+      </table>
+      <div class="pagination">
+        <button class="btn btn-secondary" id="btn-prev-page">Previous</button>
+        <span id="page-indicator">Page 1</span>
+        <button class="btn btn-secondary" id="btn-next-page">Next</button>
+      </div>
+    </section>
+
+    <!-- PANEL 6: ORDER INSPECTOR -->
+    <section id="tab-inspector" class="panel">
+      <h2>Order Inspector</h2>
+      <div class="inspector-search-bar">
+        <input type="text" id="inspector-order-id" class="input-search" placeholder="Enter Order ID (e.g. ord_merch_0001_000001)...">
+        <button class="btn btn-primary" id="btn-inspect">Inspect Journey</button>
+      </div>
+      <div id="inspector-results" class="card mt-2" style="display: none;">
+        <h3 id="insp-order-title">Order Journey Details</h3>
+        <div class="grid-2">
+          <div>
+            <p><strong>Merchant ID:</strong> <span id="insp-merch"></span></p>
+            <p><strong>Customer ID:</strong> <span id="insp-cust"></span></p>
+            <p><strong>Financed Amount:</strong> <span id="insp-amount"></span></p>
+            <p><strong>Decision Outcome:</strong> <span id="insp-outcome" class="badge"></span></p>
+            <p><strong>Scorecard Score:</strong> <span id="insp-score"></span></p>
+          </div>
+          <div>
+            <p><strong>Loan ID:</strong> <span id="insp-loan-id"></span></p>
+            <p><strong>Loan State:</strong> <span id="insp-loan-state"></span></p>
+            <p><strong>Status:</strong> <span id="insp-status"></span></p>
+          </div>
+        </div>
+        <h4 class="mt-2">Timeline</h4>
+        <ul id="insp-timeline" class="timeline-list"></ul>
+        <h4 class="mt-2">Ledger Postings</h4>
+        <ul id="insp-postings" class="timeline-list"></ul>
+      </div>
+    </section>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>
+

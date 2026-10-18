@@ -208,6 +208,71 @@ services:
       ledger-service:
         condition: service_started
 
+  # ============================================================
+  # events (outbox relay & bureau furnisher)
+  # ============================================================
+  events:
+    build:
+      context: .
+      args:
+        SERVICE: events
+    container_name: deferra-events
+    environment:
+      PORT: 8087
+      LENDING_DB_URL: postgres://lending_svc:lending_pass@postgres:5432/lending_db?sslmode=disable
+      DECISION_DB_URL: postgres://decision_svc:decision_pass@postgres:5432/decision_db?sslmode=disable
+      KAFKA_BROKERS: kafka:9092
+      BUREAU_URL: http://bureau-service:8083
+    ports:
+      - "8087:8087"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+
+  # ============================================================
+  # loadgen (load generator & customer simulator)
+  # ============================================================
+  loadgen:
+    profiles: ["demo"]
+    build:
+      context: .
+      args:
+        SERVICE: loadgen
+    container_name: deferra-loadgen
+    environment:
+      CHECKOUT_URL: http://checkout-api:8081
+      LOAN_URL: http://loan-service:8085
+      COLLECTOR_URL: http://collector:8086
+  # ============================================================
+  # ops-api (dashboard backend & live operational metrics)
+  # ============================================================
+  ops-api:
+    build:
+      context: .
+      args:
+        SERVICE: ops-api
+    container_name: deferra-ops-api
+    environment:
+      PORT: 8080
+      STATIC_DIR: /web/ops
+      KAFKA_BROKERS: kafka:9092
+      CHECKOUT_URL: http://checkout-api:8081
+      DECISION_URL: http://decision-engine:8082
+      BUREAU_URL: http://bureau-service:8083
+      LEDGER_URL: http://ledger-service:8084
+      LOAN_URL: http://loan-service:8085
+      COLLECTOR_URL: http://collector:8086
+      EVENTS_URL: http://events:8087
+    ports:
+      - "8080:8080"
+    depends_on:
+      kafka:
+        condition: service_healthy
+      checkout-api:
+        condition: service_started
+
 volumes:
   pg_data:
     name: deferra_pg_data

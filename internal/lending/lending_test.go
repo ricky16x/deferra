@@ -54,6 +54,10 @@ func (f *faultyLedgerClient) PostWriteOff(ctx context.Context, key string, custo
 	return f.realClient.PostWriteOff(ctx, key, customerID, amount)
 }
 
+func (f *faultyLedgerClient) PostReturn(ctx context.Context, key string, customerID, merchantID string, principalReduced, excessRefund, clawback, mdrReversal money.Money) error {
+	return f.realClient.PostReturn(ctx, key, customerID, merchantID, principalReduced, excessRefund, clawback, mdrReversal)
+}
+
 func setupTestEnvironment(t *testing.T) (*lending.Service, *lending.MemStore, ledger.Store, *simclock.FixedClock) {
 	t.Helper()
 	store := lending.NewMemStore()
