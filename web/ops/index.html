@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'">
   <title>Deferra — Operations & Underwriting Platform</title>
   <link rel="stylesheet" href="style.css">
 </head>
@@ -971,7 +972,6 @@
           <input type="password" id="input-admin-token" placeholder="Enter ADMIN_TOKEN" style="flex: 1; padding: 8px; background: #111; color: #fff; border: 1px solid #444; border-radius: 4px;">
           <button class="btn btn-secondary" id="btn-toggle-token" onclick="toggleTokenVisibility()">👁</button>
         </div>
-        <span class="subtext mt-1">Default local development key: <code>deferra_admin_secret_token</code></span>
       </div>
 
       <div class="mt-2" id="auth-modal-status" style="font-size: 13px;"></div>

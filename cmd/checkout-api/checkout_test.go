@@ -392,3 +392,143 @@ func TestInvalidPANAndMissingConsentDeclined(t *testing.T) {
 		t.Errorf("expected DECLINED with KNOCKOUT_MISSING_CONSENT, got %+v", dec2)
 	}
 }
+
+// TestNoSecretFallbacks verifies unknown merchants (including merch_* prefixes) are rejected with 401.
+func TestNoSecretFallbacks(t *testing.T) {
+	_, handlerSvr, _, _ := setupTestServer(t)
+	now := time.Now().UTC()
+
+	body, _ := json.Marshal(ApplicationRequest{
+		OrderID: "ord_unknown_merch",
+		Amount:  money.FromPaise(1000000),
+		Mobile:  "9876500001",
+		PAN:     "ABCDE1234F",
+		Consent: scorecard.ConsentBlock{Given: true, Purpose: "credit_assessment", TextVersion: "v1"},
+	})
+
+	req := createSignedRequest(t, http.MethodPost, handlerSvr.URL+"/v1/applications", "merch_unknown_999", "test_secret_12345", body, now, "nonce_unk_1")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("expected 401 Unauthorized for unknown merchant, got %d", resp.StatusCode)
+	}
+}
+
+// TestAcceptAndReturnProxyAuthAndOwnership verifies HMAC authentication and merchant ownership on proxy endpoints.
+func TestAcceptAndReturnProxyAuthAndOwnership(t *testing.T) {
+	identityStore := NewMemIdentityStore()
+	redisClient := redisx.NewMemClient()
+
+	loanMux := http.NewServeMux()
+	loanMux.HandleFunc("GET /v1/offers/{offer_id}", func(w http.ResponseWriter, r *http.Request) {
+		if r.PathValue("offer_id") == "off_1" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "off_1", "order_id": "ord_1"})
+			return
+		}
+		http.NotFound(w, r)
+	})
+	loanMux.HandleFunc("GET /v1/orders/{order_id}", func(w http.ResponseWriter, r *http.Request) {
+		if r.PathValue("order_id") == "ord_1" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"order_id": "ord_1", "merchant_id": "merch_owner"})
+			return
+		}
+		http.NotFound(w, r)
+	})
+	loanMux.HandleFunc("POST /v1/offers/{offer_id}/accept", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{"loan_id": 42})
+	})
+	loanMux.HandleFunc("GET /v1/loans/{loan_id}", func(w http.ResponseWriter, r *http.Request) {
+		if r.PathValue("loan_id") == "42" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 42, "merchant_id": "merch_owner"})
+			return
+		}
+		http.NotFound(w, r)
+	})
+	loanMux.HandleFunc("POST /v1/loans/{loan_id}/returns", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]any{"return_id": "ret_1"})
+	})
+
+	mockLoanSvr := httptest.NewServer(loanMux)
+	t.Cleanup(mockLoanSvr.Close)
+
+	server := NewServer(identityStore, redisClient, "", mockLoanSvr.URL, "")
+	server.SetMerchantSecret("merch_owner", "owner_secret")
+	server.SetMerchantSecret("merch_other", "other_secret")
+
+	handlerSvr := httptest.NewServer(server.Routes())
+	t.Cleanup(handlerSvr.Close)
+
+	now := time.Now().UTC()
+	acceptBody := []byte(`{"order_id":"ord_1","tenor_months":3}`)
+	returnBody := []byte(`{"return_id":"ret_1","amount":10000}`)
+
+	// 1. Unauthenticated accept -> 401
+	resp, err := http.Post(handlerSvr.URL+"/v1/offers/off_1/accept", "application/json", bytes.NewReader(acceptBody))
+	if err != nil {
+		t.Fatalf("unauth accept failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("expected 401 for unauthenticated accept, got %d", resp.StatusCode)
+	}
+
+	// 2. Wrong merchant accept -> 403
+	reqWrongAcc := createSignedRequest(t, http.MethodPost, handlerSvr.URL+"/v1/offers/off_1/accept", "merch_other", "other_secret", acceptBody, now, "nonce_acc_1")
+	resp, err = http.DefaultClient.Do(reqWrongAcc)
+	if err != nil {
+		t.Fatalf("wrong merchant accept failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Errorf("expected 403 for wrong merchant accept, got %d", resp.StatusCode)
+	}
+
+	// 3. Owning merchant accept -> 201
+	reqOwnerAcc := createSignedRequest(t, http.MethodPost, handlerSvr.URL+"/v1/offers/off_1/accept", "merch_owner", "owner_secret", acceptBody, now, "nonce_acc_2")
+	resp, err = http.DefaultClient.Do(reqOwnerAcc)
+	if err != nil {
+		t.Fatalf("owner accept failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Errorf("expected 201 for owner accept, got %d", resp.StatusCode)
+	}
+
+	// 4. Unauthenticated return -> 401
+	resp, err = http.Post(handlerSvr.URL+"/v1/loans/42/returns", "application/json", bytes.NewReader(returnBody))
+	if err != nil {
+		t.Fatalf("unauth return failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("expected 401 for unauthenticated return, got %d", resp.StatusCode)
+	}
+
+	// 5. Wrong merchant return -> 403
+	reqWrongRet := createSignedRequest(t, http.MethodPost, handlerSvr.URL+"/v1/loans/42/returns", "merch_other", "other_secret", returnBody, now, "nonce_ret_1")
+	resp, err = http.DefaultClient.Do(reqWrongRet)
+	if err != nil {
+		t.Fatalf("wrong merchant return failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Errorf("expected 403 for wrong merchant return, got %d", resp.StatusCode)
+	}
+
+	// 6. Owning merchant return -> 200
+	reqOwnerRet := createSignedRequest(t, http.MethodPost, handlerSvr.URL+"/v1/loans/42/returns", "merch_owner", "owner_secret", returnBody, now, "nonce_ret_2")
+	resp, err = http.DefaultClient.Do(reqOwnerRet)
+	if err != nil {
+		t.Fatalf("owner return failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("expected 200 for owner return, got %d", resp.StatusCode)
+	}
+}

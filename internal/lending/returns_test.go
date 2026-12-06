@@ -2,6 +2,7 @@ package lending_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -411,5 +412,95 @@ func TestReturnIdempotency(t *testing.T) {
 	}
 	if len(ledger.returnCalls) != 1 {
 		t.Errorf("expected exactly 1 ledger posting on idempotent retry, got %d", len(ledger.returnCalls))
+	}
+}
+
+func TestReturnValidationAndCap(t *testing.T) {
+	svc, store, ledger, _ := setupReturnService(t)
+	ctx := context.Background()
+
+	// 1. Over-cap return on ₹1,000 loan (₹10L return) is rejected
+	loan := createTestLoan(t, store, lending.StateActiveInterestFree, money.FromPaise(100000)) // ₹1,000
+	_, err := svc.ProcessReturn(ctx, loan.ID, lending.ProcessReturnRequest{
+		ReturnID: "ret_overcap_1",
+		Amount:   money.FromPaise(100000000), // ₹10,00,000
+	})
+	if !errors.Is(err, lending.ErrReturnExceedsCap) {
+		t.Errorf("expected ErrReturnExceedsCap, got %v", err)
+	}
+	if len(ledger.returnCalls) != 0 {
+		t.Errorf("expected 0 ledger calls on rejected return, got %d", len(ledger.returnCalls))
+	}
+
+	// 2. Cumulative returns cannot exceed original financed amount
+	if _, err := svc.ProcessReturn(ctx, loan.ID, lending.ProcessReturnRequest{
+		ReturnID: "ret_cum_1",
+		Amount:   money.FromPaise(60000), // ₹600
+	}); err != nil {
+		t.Fatalf("first partial return failed: %v", err)
+	}
+	_, err = svc.ProcessReturn(ctx, loan.ID, lending.ProcessReturnRequest{
+		ReturnID: "ret_cum_2",
+		Amount:   money.FromPaise(50000), // ₹500 -> total ₹1,100 > ₹1,000
+	})
+	if !errors.Is(err, lending.ErrReturnExceedsCap) {
+		t.Errorf("expected ErrReturnExceedsCap on second partial return, got %v", err)
+	}
+
+	// 3. Reusing return_id on a different loan or with different amount fails with ErrReturnConflict
+	_ = store.CreateOrder(ctx, lending.Order{
+		OrderID:    "ord_return_2",
+		MerchantID: "merch_test_1",
+		CustomerID: "cust_return_1",
+		Amount:     money.FromPaise(200000),
+		Status:     lending.OrderStatusFunded,
+	})
+	loan2, err := store.CreatePendingLoan(ctx, lending.Loan{
+		OrderID:       "ord_return_2",
+		CustomerID:    "cust_return_1",
+		MerchantID:    "merch_test_1",
+		Principal:     money.FromPaise(200000),
+		Tier:          2,
+		FreeDays:      45,
+		AnnualRateBps: 3600,
+		TenorMonths:   3,
+		State:         lending.StateActiveInterestFree,
+	})
+	if err != nil {
+		t.Fatalf("failed to create loan2: %v", err)
+	}
+	_ = store.UpdateLoanPrincipalAndState(ctx, loan2.ID, money.FromPaise(200000), lending.StateActiveInterestFree)
+	_, err = svc.ProcessReturn(ctx, loan2.ID, lending.ProcessReturnRequest{
+		ReturnID: "ret_cum_1",
+		Amount:   money.FromPaise(60000),
+	})
+	if !errors.Is(err, lending.ErrReturnConflict) {
+		t.Errorf("expected ErrReturnConflict for return_id reused on different loan, got %v", err)
+	}
+	_, err = svc.ProcessReturn(ctx, loan.ID, lending.ProcessReturnRequest{
+		ReturnID: "ret_cum_1",
+		Amount:   money.FromPaise(70000),
+	})
+	if !errors.Is(err, lending.ErrReturnConflict) {
+		t.Errorf("expected ErrReturnConflict for return_id reused with different amount, got %v", err)
+	}
+
+	// 4. CLOSED and PENDING_FUNDING loans cannot accept returns
+	closedLoan := createTestLoan(t, store, lending.StateClosed, money.FromPaise(100000))
+	_, err = svc.ProcessReturn(ctx, closedLoan.ID, lending.ProcessReturnRequest{
+		ReturnID: "ret_closed_1",
+		Amount:   money.FromPaise(10000),
+	})
+	if !errors.Is(err, lending.ErrInvalidReturn) {
+		t.Errorf("expected ErrInvalidReturn for CLOSED loan, got %v", err)
+	}
+
+	pendingLoan := createTestLoan(t, store, lending.StatePendingFunding, money.FromPaise(100000))
+	_, err = svc.ProcessReturn(ctx, pendingLoan.ID, lending.ProcessReturnRequest{
+		ReturnID: "ret_pending_1",
+		Amount:   money.FromPaise(10000),
+	})
+	if !errors.Is(err, lending.ErrInvalidReturn) {
+		t.Errorf("expected ErrInvalidReturn for PENDING_FUNDING loan, got %v", err)
 	}
 }

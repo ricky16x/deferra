@@ -195,7 +195,7 @@ func loadOrGenerateShops(dataDir string, count int, seed int64) []ShopSim {
 
 	for i := 0; i < count; i++ {
 		mID := fmt.Sprintf("merch_%04d", i+1)
-		mac := hmac.New(sha256.New, []byte(fmt.Sprintf("secret_seed_%d", seed)))
+		mac := hmac.New(sha256.New, fmt.Appendf(nil, "secret_seed_%d", seed))
 		mac.Write([]byte(mID))
 		secret := hex.EncodeToString(mac.Sum(nil))[:32]
 
@@ -729,9 +729,17 @@ func (c *LoadgenController) executeJourney(ctx context.Context, s ShopSim, order
 				"order_id":     orderID,
 				"tenor_months": 3,
 			})
-			acceptURL := fmt.Sprintf("%s/v1/offers/%s/accept", c.cfg.CheckoutURL, offerID)
+			acceptPath := fmt.Sprintf("/v1/offers/%s/accept", offerID)
+			acceptURL := c.cfg.CheckoutURL + acceptPath
 			aReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, acceptURL, bytes.NewReader(acceptBody))
+			aTS := fmt.Sprintf("%d", time.Now().UnixMilli())
+			aNonce := fmt.Sprintf("nonce_%s_%d_acc", s.ID, time.Now().UnixNano())
+			aSig := signRequest(s.Secret, http.MethodPost, acceptPath, aTS, aNonce, acceptBody)
 			aReq.Header.Set("Content-Type", "application/json")
+			aReq.Header.Set("X-Merchant-Id", s.ID)
+			aReq.Header.Set("X-Timestamp", aTS)
+			aReq.Header.Set("X-Nonce", aNonce)
+			aReq.Header.Set("X-Signature", aSig)
 
 			aResp, aErr := c.client.Do(aReq)
 			if aErr == nil {
@@ -767,9 +775,17 @@ func (c *LoadgenController) executeJourney(ctx context.Context, s ShopSim, order
 								"return_id": fmt.Sprintf("ret_%s", orderID),
 								"amount":    amount / 2, // partial return
 							})
-							retURL := fmt.Sprintf("%s/v1/loans/%d/returns", c.cfg.CheckoutURL, loanID)
+							retPath := fmt.Sprintf("/v1/loans/%d/returns", loanID)
+							retURL := c.cfg.CheckoutURL + retPath
 							rtReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, retURL, bytes.NewReader(retBody))
+							rtTS := fmt.Sprintf("%d", time.Now().UnixMilli())
+							rtNonce := fmt.Sprintf("nonce_%s_%d_ret", s.ID, time.Now().UnixNano())
+							rtSig := signRequest(s.Secret, http.MethodPost, retPath, rtTS, rtNonce, retBody)
 							rtReq.Header.Set("Content-Type", "application/json")
+							rtReq.Header.Set("X-Merchant-Id", s.ID)
+							rtReq.Header.Set("X-Timestamp", rtTS)
+							rtReq.Header.Set("X-Nonce", rtNonce)
+							rtReq.Header.Set("X-Signature", rtSig)
 							if rtResp, rtErr := c.client.Do(rtReq); rtErr == nil {
 								rtResp.Body.Close()
 								c.metrics.ReturnsProcessed.Add(1)

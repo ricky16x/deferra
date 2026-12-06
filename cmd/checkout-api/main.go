@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -236,12 +235,6 @@ func (s *Server) getMerchantSecret(ctx context.Context, merchantID string) strin
 		}
 	}
 
-	if strings.HasPrefix(merchantID, "merch_") {
-		mac := hmac.New(sha256.New, []byte("secret_seed_42"))
-		mac.Write([]byte(merchantID))
-		return hex.EncodeToString(mac.Sum(nil))[:32]
-	}
-
 	return ""
 }
 
@@ -291,20 +284,21 @@ func (s *Server) handleAdminIntake(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleApplication(w http.ResponseWriter, r *http.Request) {
-	// 1. Check maintenance mode
-	if !s.intakeEnabled.Load() {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
-			"error": "maintenance mode: application intake is currently paused",
-		})
-		return
-	}
+const maxRequestBodyBytes = 1 << 20 // 1 MiB
 
-	// 2. Read request body bytes for HMAC and JSON parsing
+// authenticateMerchant reads the request body, verifies HMAC headers, enforces replay protection,
+// and applies per-merchant rate limiting.
+func (s *Server) authenticateMerchant(w http.ResponseWriter, r *http.Request) (string, []byte, bool) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 	bodyBytes, err := io.ReadAll(r.Body)
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body too large"})
+			return "", nil, false
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "failed to read request body"})
-		return
+		return "", nil, false
 	}
 
 	merchantID := r.Header.Get(hmacauth.HeaderMerchantID)
@@ -314,37 +308,35 @@ func (s *Server) handleApplication(w http.ResponseWriter, r *http.Request) {
 
 	if merchantID == "" || timestampStr == "" || nonce == "" || signature == "" {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "missing authentication headers"})
-		return
+		return "", nil, false
 	}
 
-	// Fetch merchant secret
 	secret := s.getMerchantSecret(r.Context(), merchantID)
 	if secret == "" {
-		// Secret lookup fallback: try default test secret if not set
-		secret = "test_secret_12345"
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unknown merchant or invalid credentials"})
+		return "", nil, false
 	}
 
-	// Verify HMAC signature
 	now := time.Now().UTC()
 	if err := hmacauth.VerifySignature(secret, r.Method, r.URL.Path, timestampStr, nonce, signature, bodyBytes, now); err != nil {
 		if errors.Is(err, hmacauth.ErrTimestampExpired) {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "timestamp expired or invalid"})
-			return
+			return "", nil, false
 		}
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid request signature"})
-		return
+		return "", nil, false
 	}
 
-	// Replay protection via Redis SET NX (TTL 5 min)
-	ok, err := s.redisClient.CheckAndSetNonce(r.Context(), merchantID, nonce, 5*time.Minute)
+	// Replay protection via Redis SET NX (TTL 10 min to cover ±5 min timestamp window)
+	ok, err := s.redisClient.CheckAndSetNonce(r.Context(), merchantID, nonce, 10*time.Minute)
 	if err != nil {
 		// Fail-closed per Spec Section 5.2
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "rate limit service unavailable (fail-closed)"})
-		return
+		return "", nil, false
 	}
 	if !ok {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "nonce already used (replay rejected)"})
-		return
+		return "", nil, false
 	}
 
 	// Rate limiting via Redis
@@ -352,12 +344,31 @@ func (s *Server) handleApplication(w http.ResponseWriter, r *http.Request) {
 	reqCount, err := s.redisClient.IncrRateLimit(r.Context(), minuteKey, 2*time.Minute)
 	if err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "rate limit service unavailable (fail-closed)"})
-		return
+		return "", nil, false
 	}
 	if reqCount > 1000 { // Max 1000 requests per minute per merchant
 		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "merchant rate limit exceeded"})
+		return "", nil, false
+	}
+
+	return merchantID, bodyBytes, true
+}
+
+func (s *Server) handleApplication(w http.ResponseWriter, r *http.Request) {
+	// 1. Check maintenance mode
+	if !s.intakeEnabled.Load() {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"error": "maintenance mode: application intake is currently paused",
+		})
 		return
 	}
+
+	// 2. Authenticate merchant and verify HMAC signature
+	merchantID, bodyBytes, ok := s.authenticateMerchant(w, r)
+	if !ok {
+		return
+	}
+	now := time.Now().UTC()
 
 	// 3. Decode JSON request
 	var appReq ApplicationRequest
@@ -492,7 +503,8 @@ func (s *Server) handleApplication(w http.ResponseWriter, r *http.Request) {
 			bureauUnavailable = true
 		} else {
 			defer bResp.Body.Close()
-			if bResp.StatusCode == http.StatusOK {
+			switch bResp.StatusCode {
+			case http.StatusOK:
 				var rep bureau.BureauReport
 				if err := json.NewDecoder(bResp.Body).Decode(&rep); err == nil {
 					bureauReport = &rep
@@ -500,10 +512,10 @@ func (s *Server) handleApplication(w http.ResponseWriter, r *http.Request) {
 					repBytes, _ := json.Marshal(rep)
 					_ = s.redisClient.SetBureauCache(r.Context(), panHash, repBytes, 24*time.Hour)
 				}
-			} else if bResp.StatusCode == http.StatusNotFound {
+			case http.StatusNotFound:
 				// Thin file / no record
 				bureauReport = nil
-			} else {
+			default:
 				bureauUnavailable = true
 			}
 		}
@@ -703,12 +715,68 @@ func (s *Server) handleApplication(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *Server) fetchLoanServiceJSON(ctx context.Context, path string, dst any) (int, error) {
+	if s.loanURL == "" {
+		return http.StatusServiceUnavailable, errors.New("loan service not configured")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.loanURL+path, nil)
+	if err != nil {
+		return http.StatusInternalServerError, err
+	}
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		return http.StatusServiceUnavailable, errors.New("loan service unavailable")
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return resp.StatusCode, fmt.Errorf("loan service returned status %d", resp.StatusCode)
+	}
+	if err := json.NewDecoder(resp.Body).Decode(dst); err != nil {
+		return http.StatusBadGateway, err
+	}
+	return http.StatusOK, nil
+}
+
 // handleAcceptOfferProxy proxies offer acceptance to loan-service
 func (s *Server) handleAcceptOfferProxy(w http.ResponseWriter, r *http.Request) {
-	offerID := r.PathValue("offer_id")
-	bodyBytes, _ := io.ReadAll(r.Body)
+	merchantID, bodyBytes, ok := s.authenticateMerchant(w, r)
+	if !ok {
+		return
+	}
 
-	acceptURL := fmt.Sprintf("%s/v1/offers/%s/accept", s.loanURL, offerID)
+	offerID := r.PathValue("offer_id")
+	if offerID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "offer_id is required"})
+		return
+	}
+
+	var off lending.Offer
+	if status, err := s.fetchLoanServiceJSON(r.Context(), "/v1/offers/"+url.PathEscape(offerID), &off); err != nil {
+		if status == http.StatusNotFound {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "offer not found"})
+			return
+		}
+		writeJSON(w, status, map[string]string{"error": err.Error()})
+		return
+	}
+
+	var ord lending.Order
+	if status, err := s.fetchLoanServiceJSON(r.Context(), "/v1/orders/"+url.PathEscape(off.OrderID), &ord); err != nil {
+		if status == http.StatusNotFound {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "order not found"})
+			return
+		}
+		writeJSON(w, status, map[string]string{"error": err.Error()})
+		return
+	}
+
+	if ord.MerchantID != merchantID {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden: offer does not belong to merchant"})
+		return
+	}
+
+	acceptURL := fmt.Sprintf("%s/v1/offers/%s/accept", s.loanURL, url.PathEscape(offerID))
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, acceptURL, bytes.NewReader(bodyBytes))
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -730,10 +798,33 @@ func (s *Server) handleAcceptOfferProxy(w http.ResponseWriter, r *http.Request) 
 
 // handleReturnProxy proxies goods returns to loan-service per Spec Section 2.7
 func (s *Server) handleReturnProxy(w http.ResponseWriter, r *http.Request) {
-	loanID := r.PathValue("loan_id")
-	bodyBytes, _ := io.ReadAll(r.Body)
+	merchantID, bodyBytes, ok := s.authenticateMerchant(w, r)
+	if !ok {
+		return
+	}
 
-	returnURL := fmt.Sprintf("%s/v1/loans/%s/returns", s.loanURL, loanID)
+	loanID := r.PathValue("loan_id")
+	if loanID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "loan_id is required"})
+		return
+	}
+
+	var loan lending.Loan
+	if status, err := s.fetchLoanServiceJSON(r.Context(), "/v1/loans/"+url.PathEscape(loanID), &loan); err != nil {
+		if status == http.StatusNotFound {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "loan not found"})
+			return
+		}
+		writeJSON(w, status, map[string]string{"error": err.Error()})
+		return
+	}
+
+	if loan.MerchantID != merchantID {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden: loan does not belong to merchant"})
+		return
+	}
+
+	returnURL := fmt.Sprintf("%s/v1/loans/%s/returns", s.loanURL, url.PathEscape(loanID))
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, returnURL, bytes.NewReader(bodyBytes))
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})

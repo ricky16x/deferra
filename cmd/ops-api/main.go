@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha1"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -567,7 +568,8 @@ func (m *JobManager) StartVerifier() (*Job, error) {
 			for scanner.Scan() {
 				line := scanner.Text()
 				m.mu.Lock()
-				outBuf.WriteString(line + "\n")
+				outBuf.WriteString(line)
+				outBuf.WriteByte('\n')
 				if outBuf.Len() > 100000 {
 					trimmed := outBuf.Bytes()[outBuf.Len()-100000:]
 					outBuf.Reset()
@@ -738,7 +740,8 @@ func (m *JobManager) StartLoadTest(shops int, durationSec int, rate int, seed in
 			for scanner.Scan() {
 				line := scanner.Text()
 				m.mu.Lock()
-				outBuf.WriteString(line + "\n")
+				outBuf.WriteString(line)
+				outBuf.WriteByte('\n')
 				if outBuf.Len() > 100000 {
 					trimmed := outBuf.Bytes()[outBuf.Len()-100000:]
 					outBuf.Reset()
@@ -746,6 +749,9 @@ func (m *JobManager) StartLoadTest(shops int, durationSec int, rate int, seed in
 				}
 				job.Output = outBuf.String()
 				m.mu.Unlock()
+			}
+			if err := scanner.Err(); err != nil {
+				slog.Warn("loadtest output scan error", "error", err)
 			}
 		}()
 
@@ -1562,23 +1568,27 @@ func (s *Server) Routes() http.Handler {
 
 func (s *Server) checkAdminAuth(w http.ResponseWriter, r *http.Request) bool {
 	if s.adminToken == "" {
-		return true
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"error":   "unauthorized",
+			"message": "Admin token not configured.",
+		})
+		return false
 	}
 	token := r.Header.Get("X-Admin-Token")
 	if token == "" {
 		auth := r.Header.Get("Authorization")
 		if strings.HasPrefix(auth, "Bearer ") {
 			token = strings.TrimPrefix(auth, "Bearer ")
-		} else if qToken := r.URL.Query().Get("token"); qToken != "" {
-			token = qToken
 		}
 	}
-	if token == "" || (token != s.adminToken && token != "deferra_admin_secret_token") {
+	if token == "" || subtle.ConstantTimeCompare([]byte(token), []byte(s.adminToken)) != 1 {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusUnauthorized)
 		_ = json.NewEncoder(w).Encode(map[string]string{
 			"error":   "unauthorized",
-			"message": "Admin token required for operational controls and test execution. Configure ADMIN_TOKEN or use local development key: deferra_admin_secret_token",
+			"message": "Valid admin token required for operational controls and test execution.",
 		})
 		return false
 	}
@@ -3922,7 +3932,7 @@ func main() {
 	staticDir := flag.String("static-dir", "web/ops", "path to dashboard static HTML/CSS/JS files")
 	reportDir := flag.String("report-dir", "reports", "path to verifier markdown reports")
 	kafkaBrokers := flag.String("kafka-brokers", "localhost:9092", "kafka bootstrap brokers")
-	adminToken := flag.String("admin-token", getEnv("ADMIN_TOKEN", "deferra_admin_secret_token"), "admin authentication token")
+	adminToken := flag.String("admin-token", getEnv("ADMIN_TOKEN", ""), "admin authentication token")
 	redisAddr := flag.String("redis-addr", getEnv("REDIS_ADDR", "localhost:6379"), "redis address")
 	loadgenURL := flag.String("loadgen-url", getEnv("LOADGEN_URL", "http://localhost:8088"), "loadgen control URL")
 	flag.Parse()

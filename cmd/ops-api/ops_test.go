@@ -739,3 +739,48 @@ func TestOpsServer_DataExplorationEndpoints(t *testing.T) {
 		}
 	}
 }
+
+func TestOpsServer_CheckAdminAuthHardening(t *testing.T) {
+	// 1. Empty admin token fails closed
+	state := NewOpsState()
+	serverEmpty := NewServer(state, "", "")
+	muxEmpty := serverEmpty.Routes()
+
+	req := httptest.NewRequest("POST", "/api/auth/verify", nil)
+	rec := httptest.NewRecorder()
+	muxEmpty.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when ADMIN_TOKEN is empty, got %d", rec.Code)
+	}
+
+	// 2. Configured token rejects default backdoor token and query string token, and doesn't leak secret
+	server := NewServer(state, "", "")
+	server.SetAdminToken("real-prod-secret")
+	mux := server.Routes()
+
+	reqBackdoor := httptest.NewRequest("POST", "/api/auth/verify", nil)
+	reqBackdoor.Header.Set("X-Admin-Token", "deferra_admin_secret_token")
+	recBackdoor := httptest.NewRecorder()
+	mux.ServeHTTP(recBackdoor, reqBackdoor)
+	if recBackdoor.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for default backdoor token, got %d", recBackdoor.Code)
+	}
+	if strings.Contains(recBackdoor.Body.String(), "deferra_admin_secret_token") {
+		t.Fatalf("401 response body leaked default token: %s", recBackdoor.Body.String())
+	}
+
+	reqQuery := httptest.NewRequest("POST", "/api/auth/verify?token=real-prod-secret", nil)
+	recQuery := httptest.NewRecorder()
+	mux.ServeHTTP(recQuery, reqQuery)
+	if recQuery.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for query string token, got %d", recQuery.Code)
+	}
+
+	reqValid := httptest.NewRequest("POST", "/api/auth/verify", nil)
+	reqValid.Header.Set("Authorization", "Bearer real-prod-secret")
+	recValid := httptest.NewRecorder()
+	mux.ServeHTTP(recValid, reqValid)
+	if recValid.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid Bearer token, got %d", recValid.Code)
+	}
+}

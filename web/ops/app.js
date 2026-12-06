@@ -1,5 +1,29 @@
 // Deferra Operations Dashboard — Full Implementation (Phases 11, 12, 13)
 
+function escapeHtml(val) {
+  if (val === null || val === undefined) return "";
+  return String(val)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+document.addEventListener("click", (ev) => {
+  const el = ev.target.closest("[data-action]");
+  if (!el) return;
+  if (el.tagName === "A") ev.preventDefault();
+  const modalToClose = el.getAttribute("data-close-modal");
+  if (modalToClose) closeModal(modalToClose);
+  const action = el.getAttribute("data-action");
+  const id = el.getAttribute("data-id") || "";
+  if (action === "view-loan") viewLoanDetails(id);
+  else if (action === "inspect-order") inspectOrder(id);
+  else if (action === "view-customer") viewCustomerDetails(id);
+  else if (action === "view-merchant") viewMerchantDetails(id);
+});
+
 // Pagination State
 let ordersPage = 1;
 let loansPage = 1;
@@ -116,13 +140,10 @@ document.querySelectorAll(".tab-btn").forEach(btn => {
 // ==========================================
 // AUTHENTICATION MANAGEMENT
 // ==========================================
-const DEFAULT_ADMIN_TOKEN = "deferra_admin_secret_token";
-
 function getAdminToken() {
-  let token = localStorage.getItem("deferra_admin_token");
-  if (!token || token.trim() === "" || token === "undefined" || token === "null" || token === "deferra-admin-token") {
-    token = DEFAULT_ADMIN_TOKEN;
-    localStorage.setItem("deferra_admin_token", token);
+  const token = localStorage.getItem("deferra_admin_token");
+  if (!token || token.trim() === "" || token === "undefined" || token === "null") {
+    return "";
   }
   return token;
 }
@@ -193,7 +214,7 @@ async function testAuthToken() {
       updateAuthPillStatus(false);
     }
   } catch (err) {
-    if (statusDiv) statusDiv.innerHTML = '<span class="text-red">Network error: ' + err.message + '</span>';
+    if (statusDiv) statusDiv.innerHTML = `<span class="text-red">Network error: ${escapeHtml(err.message)}</span>`;
   }
 }
 
@@ -218,14 +239,6 @@ async function adminFetch(url, body, method = "POST") {
 
   let res = await fetch(url, opts);
   if (res.status === 401) {
-    // Auto-heal by retrying with the canonical default development admin token
-    localStorage.setItem("deferra_admin_token", DEFAULT_ADMIN_TOKEN);
-    opts.headers["X-Admin-Token"] = DEFAULT_ADMIN_TOKEN;
-    res = await fetch(url, opts);
-    if (res.ok) {
-      updateAuthPillStatus(true);
-      return res;
-    }
     updateAuthPillStatus(false);
     openAuthModal();
     const statusDiv = document.getElementById("auth-modal-status");
@@ -432,21 +445,21 @@ async function loadOrders(page = 1) {
       const statusBadge = (o.status === "FUNDED" || o.status === "ACCEPTED") ? "badge-green" : (o.status === "REJECTED" || o.status === "CANCELLED" ? "badge-red" : "badge-blue");
       const decBadge = o.decision_outcome === "APPROVED" ? "badge-green" : (o.decision_outcome === "DECLINED" ? "badge-red" : "badge-yellow");
       const scoreStr = formatScore(o.decision_score);
-      const loanRef = o.loan_id ? `<a href="#" onclick="viewLoanDetails('${o.loan_id}'); return false;">#${o.loan_id} (${o.loan_state || "ACTIVE"})</a>` : "-";
+      const loanRef = o.loan_id ? `<a href="#" data-action="view-loan" data-id="${escapeHtml(o.loan_id)}">#${escapeHtml(o.loan_id)} (${escapeHtml(o.loan_state || "ACTIVE")})</a>` : "-";
 
       return `
         <tr>
-          <td><code>${o.order_id}</code></td>
-          <td>${formatDateTime(o.created_at)}</td>
-          <td><code>${o.merchant_id}</code></td>
-          <td><code>${o.customer_id}</code></td>
-          <td><strong>${formatPaise(o.amount)}</strong></td>
-          <td><span class="badge ${statusBadge}">${o.status}</span></td>
-          <td><span class="badge ${decBadge}">${o.decision_outcome || "PENDING"}</span></td>
-          <td>${scoreStr}</td>
+          <td><code>${escapeHtml(o.order_id)}</code></td>
+          <td>${escapeHtml(formatDateTime(o.created_at))}</td>
+          <td><code>${escapeHtml(o.merchant_id)}</code></td>
+          <td><code>${escapeHtml(o.customer_id)}</code></td>
+          <td><strong>${escapeHtml(formatPaise(o.amount))}</strong></td>
+          <td><span class="badge ${statusBadge}">${escapeHtml(o.status)}</span></td>
+          <td><span class="badge ${decBadge}">${escapeHtml(o.decision_outcome || "PENDING")}</span></td>
+          <td>${escapeHtml(scoreStr)}</td>
           <td>${loanRef}</td>
           <td>
-            <button class="btn btn-secondary btn-sm" onclick="inspectOrder('${o.order_id}')">Inspect</button>
+            <button class="btn btn-secondary btn-sm" data-action="inspect-order" data-id="${escapeHtml(o.order_id)}">Inspect</button>
           </td>
         </tr>
       `;
@@ -455,7 +468,7 @@ async function loadOrders(page = 1) {
     updateOrdersPagination(data.total || 0, data.page || ordersPage, data.limit || 15);
   } catch (err) {
     console.warn("Failed to load orders:", err);
-    if (tbody) tbody.innerHTML = `<tr><td colspan="10" style="text-align: center; color: var(--accent-red);">Error loading orders: ${err.message}</td></tr>`;
+    if (tbody) tbody.innerHTML = `<tr><td colspan="10" style="text-align: center; color: var(--accent-red);">Error loading orders: ${escapeHtml(err.message)}</td></tr>`;
   }
 }
 
@@ -514,20 +527,20 @@ async function loadLoans(page = 1) {
 
       return `
         <tr>
-          <td><code>#${loanId}</code></td>
-          <td><code>${l.order_id}</code></td>
-          <td><code>${l.customer_id}</code></td>
-          <td><code>${l.merchant_id}</code></td>
-          <td><strong>${formatPaise(l.principal)}</strong></td>
-          <td class="${outstandingVal > 0 ? 'text-yellow' : 'text-green'}"><strong>${formatPaise(outstandingVal)}</strong></td>
-          <td><span class="tag">Tier ${tierVal}</span></td>
-          <td>${l.free_days}d</td>
-          <td>${annualRatePct}</td>
-          <td>${l.tenor_months}m</td>
-          <td><span class="badge ${stateBadge}">${l.state}</span></td>
-          <td>${formatDateTime(l.created_at)}</td>
+          <td><code>#${escapeHtml(loanId)}</code></td>
+          <td><code>${escapeHtml(l.order_id)}</code></td>
+          <td><code>${escapeHtml(l.customer_id)}</code></td>
+          <td><code>${escapeHtml(l.merchant_id)}</code></td>
+          <td><strong>${escapeHtml(formatPaise(l.principal))}</strong></td>
+          <td class="${outstandingVal > 0 ? 'text-yellow' : 'text-green'}"><strong>${escapeHtml(formatPaise(outstandingVal))}</strong></td>
+          <td><span class="tag">Tier ${escapeHtml(tierVal)}</span></td>
+          <td>${escapeHtml(l.free_days)}d</td>
+          <td>${escapeHtml(annualRatePct)}</td>
+          <td>${escapeHtml(l.tenor_months)}m</td>
+          <td><span class="badge ${stateBadge}">${escapeHtml(l.state)}</span></td>
+          <td>${escapeHtml(formatDateTime(l.created_at))}</td>
           <td>
-            <button class="btn btn-secondary btn-sm" onclick="viewLoanDetails('${loanId}')">Details</button>
+            <button class="btn btn-secondary btn-sm" data-action="view-loan" data-id="${escapeHtml(loanId)}">Details</button>
           </td>
         </tr>
       `;
@@ -536,7 +549,7 @@ async function loadLoans(page = 1) {
     updateLoansPagination(data.total || 0, data.page || loansPage, data.limit || 15);
   } catch (err) {
     console.warn("Failed to load loans:", err);
-    if (tbody) tbody.innerHTML = `<tr><td colspan="13" style="text-align: center; color: var(--accent-red);">Error loading loans: ${err.message}</td></tr>`;
+    if (tbody) tbody.innerHTML = `<tr><td colspan="13" style="text-align: center; color: var(--accent-red);">Error loading loans: ${escapeHtml(err.message)}</td></tr>`;
   }
 }
 
@@ -567,7 +580,7 @@ async function viewLoanDetails(loanId) {
   try {
     const res = await fetch(`/api/loans/${encodeURIComponent(loanId)}`);
     if (!res.ok) {
-      if (content) content.innerHTML = `<p class="text-red" style="padding: 20px;">Loan #${loanId} not found.</p>`;
+      if (content) content.innerHTML = `<p class="text-red" style="padding: 20px;">Loan #${escapeHtml(loanId)} not found.</p>`;
       return;
     }
     const data = await res.json();
@@ -601,13 +614,13 @@ async function viewLoanDetails(loanId) {
           </div>
           <div class="card card-sm">
             <span class="h-label">PRICING TIER & TERMS</span>
-            <span class="h-val text-blue">Tier ${tierVal}</span>
-            <span class="subtext">${l.free_days} free days | ${ratePct}</span>
+            <span class="h-val text-blue">Tier ${escapeHtml(tierVal)}</span>
+            <span class="subtext">${escapeHtml(l.free_days)} free days | ${escapeHtml(ratePct)}</span>
           </div>
           <div class="card card-sm">
             <span class="h-label">CURRENT STATE</span>
-            <span class="badge ${stateBadge}" style="display: inline-block; margin-top: 6px;">${l.state}</span>
-            <span class="subtext" style="display: block; margin-top: 4px;">Created: ${formatDateTime(l.created_at)}</span>
+            <span class="badge ${stateBadge}" style="display: inline-block; margin-top: 6px;">${escapeHtml(l.state)}</span>
+            <span class="subtext" style="display: block; margin-top: 4px;">Created: ${escapeHtml(formatDateTime(l.created_at))}</span>
           </div>
         </div>
 
@@ -616,14 +629,14 @@ async function viewLoanDetails(loanId) {
           <h4>Associated Journey References</h4>
           <div class="grid-2 mt-1">
             <div>
-              <p><strong>Order ID:</strong> <code>${l.order_id}</code> <button class="btn btn-secondary btn-sm" onclick="closeModal('loan-details-modal'); inspectOrder('${l.order_id}')">Inspect</button></p>
-              <p><strong>Merchant ID:</strong> <code>${l.merchant_id}</code></p>
-              <p><strong>Customer ID:</strong> <code>${l.customer_id}</code> <button class="btn btn-secondary btn-sm" onclick="closeModal('loan-details-modal'); viewCustomerDetails('${l.customer_id}')">Profile</button></p>
+              <p><strong>Order ID:</strong> <code>${escapeHtml(l.order_id)}</code> <button class="btn btn-secondary btn-sm" data-action="inspect-order" data-close-modal="loan-details-modal" data-id="${escapeHtml(l.order_id)}">Inspect</button></p>
+              <p><strong>Merchant ID:</strong> <code>${escapeHtml(l.merchant_id)}</code></p>
+              <p><strong>Customer ID:</strong> <code>${escapeHtml(l.customer_id)}</code> <button class="btn btn-secondary btn-sm" data-action="view-customer" data-close-modal="loan-details-modal" data-id="${escapeHtml(l.customer_id)}">Profile</button></p>
             </div>
             <div>
-              <p><strong>Decision Outcome:</strong> <span class="badge ${dec.outcome === 'APPROVED' ? 'badge-green' : 'badge-red'}">${dec.outcome || 'N/A'}</span></p>
-              <p><strong>Scorecard Score:</strong> ${scoreVal}</p>
-              <p><strong>Decision Reasons:</strong> ${(dec.reasons && dec.reasons.length > 0) ? dec.reasons.join(', ') : 'None'}</p>
+              <p><strong>Decision Outcome:</strong> <span class="badge ${dec.outcome === 'APPROVED' ? 'badge-green' : 'badge-red'}">${escapeHtml(dec.outcome || 'N/A')}</span></p>
+              <p><strong>Scorecard Score:</strong> ${escapeHtml(scoreVal)}</p>
+              <p><strong>Decision Reasons:</strong> ${(dec.reasons && dec.reasons.length > 0) ? escapeHtml(dec.reasons.join(', ')) : 'None'}</p>
             </div>
           </div>
         </div>
@@ -653,14 +666,14 @@ async function viewLoanDetails(loanId) {
                 const lateVal = i.late_fee !== undefined ? i.late_fee : (i.late_fee_charged ? 10000 : 0);
                 return `
                   <tr>
-                    <td><strong>#${seq}</strong></td>
-                    <td>${formatFullDate(i.due_date)}</td>
-                    <td>${formatPaise(i.principal_due)}</td>
-                    <td>${formatPaise(i.interest_due)}</td>
-                    <td class="${lateVal > 0 ? 'text-red' : ''}">${formatPaise(lateVal)}</td>
-                    <td class="text-green">${formatPaise(paidVal)}</td>
-                    <td><span class="badge ${isPaid ? 'badge-green' : (status === 'OVERDUE' ? 'badge-red' : 'badge-yellow')}">${status}</span></td>
-                    <td>${formatFullDate(i.grace_period_end || i.grace_ends)}</td>
+                    <td><strong>#${escapeHtml(seq)}</strong></td>
+                    <td>${escapeHtml(formatFullDate(i.due_date))}</td>
+                    <td>${escapeHtml(formatPaise(i.principal_due))}</td>
+                    <td>${escapeHtml(formatPaise(i.interest_due))}</td>
+                    <td class="${lateVal > 0 ? 'text-red' : ''}">${escapeHtml(formatPaise(lateVal))}</td>
+                    <td class="text-green">${escapeHtml(formatPaise(paidVal))}</td>
+                    <td><span class="badge ${isPaid ? 'badge-green' : (status === 'OVERDUE' ? 'badge-red' : 'badge-yellow')}">${escapeHtml(status)}</span></td>
+                    <td>${escapeHtml(formatFullDate(i.grace_period_end || i.grace_ends))}</td>
                   </tr>
                 `;
               }).join('')}
@@ -684,11 +697,11 @@ async function viewLoanDetails(loanId) {
             <tbody>
               ${pmts.length === 0 ? '<tr><td colspan="5" style="text-align: center; color: var(--text-muted);">No payment attempts recorded</td></tr>' : pmts.map(p => `
                 <tr>
-                  <td><code>${p.payment_id || p.id}</code></td>
-                  <td>#${p.sequence_number || p.seq || (p.installment_id ? '#' + p.installment_id : '-')}</td>
-                  <td class="text-green"><strong>${formatPaise(p.amount_paid || p.amount)}</strong></td>
-                  <td><span class="badge ${(p.status === 'SUCCESS' || p.status === 'PAID') ? 'badge-green' : 'badge-red'}">${p.status || 'PAID'}</span></td>
-                  <td>${formatDateTime(p.created_at)}</td>
+                  <td><code>${escapeHtml(p.payment_id || p.id)}</code></td>
+                  <td>#${escapeHtml(p.sequence_number || p.seq || (p.installment_id ? '#' + p.installment_id : '-'))}</td>
+                  <td class="text-green"><strong>${escapeHtml(formatPaise(p.amount_paid || p.amount))}</strong></td>
+                  <td><span class="badge ${(p.status === 'SUCCESS' || p.status === 'PAID') ? 'badge-green' : 'badge-red'}">${escapeHtml(p.status || 'PAID')}</span></td>
+                  <td>${escapeHtml(formatDateTime(p.created_at))}</td>
                 </tr>
               `).join('')}
             </tbody>
@@ -711,11 +724,11 @@ async function viewLoanDetails(loanId) {
             <tbody>
               ${rets.length === 0 ? '<tr><td colspan="5" style="text-align: center; color: var(--text-muted);">No returns processed for this loan</td></tr>' : rets.map(r => `
                 <tr>
-                  <td><code>${r.return_id || r.id}</code></td>
-                  <td><strong>${formatPaise(r.return_amount || r.amount)}</strong></td>
-                  <td>${formatPaise(r.principal_reduced || 0)}</td>
-                  <td>${formatPaise(r.excess_refund || 0)}</td>
-                  <td>${formatDateTime(r.created_at)}</td>
+                  <td><code>${escapeHtml(r.return_id || r.id)}</code></td>
+                  <td><strong>${escapeHtml(formatPaise(r.return_amount || r.amount))}</strong></td>
+                  <td>${escapeHtml(formatPaise(r.principal_reduced || 0))}</td>
+                  <td>${escapeHtml(formatPaise(r.excess_refund || 0))}</td>
+                  <td>${escapeHtml(formatDateTime(r.created_at))}</td>
                 </tr>
               `).join('')}
             </tbody>
@@ -726,7 +739,7 @@ async function viewLoanDetails(loanId) {
         <div class="card mt-2">
           <h4>Double-Entry Postings (ledger_db.postings & entries)</h4>
           <ul class="timeline-list mt-1">
-            ${posts.length === 0 ? '<li>No direct ledger postings recorded for this loan ID</li>' : posts.map(p => `<li><code>${p}</code></li>`).join('')}
+            ${posts.length === 0 ? '<li>No direct ledger postings recorded for this loan ID</li>' : posts.map(p => `<li><code>${escapeHtml(p)}</code></li>`).join('')}
           </ul>
         </div>
 
@@ -734,14 +747,14 @@ async function viewLoanDetails(loanId) {
         <div class="card mt-2">
           <h4>Lifecycle Timeline</h4>
           <ul class="timeline-list mt-1">
-            ${timeline.length === 0 ? '<li>Loan created</li>' : timeline.map(t => `<li>${t}</li>`).join('')}
+            ${timeline.length === 0 ? '<li>Loan created</li>' : timeline.map(t => `<li>${escapeHtml(t)}</li>`).join('')}
           </ul>
         </div>
       `;
     }
   } catch (err) {
     console.warn("Failed to load loan details:", err);
-    if (content) content.innerHTML = `<p class="text-red">Error loading loan: ${err.message}</p>`;
+    if (content) content.innerHTML = `<p class="text-red">Error loading loan: ${escapeHtml(err.message)}</p>`;
   }
 }
 
@@ -777,16 +790,16 @@ async function loadCustomers(page = 1) {
 
       return `
         <tr>
-          <td><code>${custId}</code></td>
-          <td>${c.mobile}</td>
-          <td><strong>${formatPaise(c.monthly_income)}</strong></td>
-          <td><span class="tag">${c.employment_type || "salaried"}</span></td>
-          <td>${formatFullDate(c.date_of_birth)}</td>
-          <td class="${exposureVal > 0 ? 'text-yellow' : 'text-green'}"><strong>${formatPaise(exposureVal)}</strong></td>
-          <td>${c.loans_count || 0}</td>
-          <td>${formatDateTime(c.created_at)}</td>
+          <td><code>${escapeHtml(custId)}</code></td>
+          <td>${escapeHtml(c.mobile)}</td>
+          <td><strong>${escapeHtml(formatPaise(c.monthly_income))}</strong></td>
+          <td><span class="tag">${escapeHtml(c.employment_type || "salaried")}</span></td>
+          <td>${escapeHtml(formatFullDate(c.date_of_birth))}</td>
+          <td class="${exposureVal > 0 ? 'text-yellow' : 'text-green'}"><strong>${escapeHtml(formatPaise(exposureVal))}</strong></td>
+          <td>${escapeHtml(c.loans_count || 0)}</td>
+          <td>${escapeHtml(formatDateTime(c.created_at))}</td>
           <td>
-            <button class="btn btn-secondary btn-sm" onclick="viewCustomerDetails('${custId}')">Profile</button>
+            <button class="btn btn-secondary btn-sm" data-action="view-customer" data-id="${escapeHtml(custId)}">Profile</button>
           </td>
         </tr>
       `;
@@ -795,7 +808,7 @@ async function loadCustomers(page = 1) {
     updateCustomersPagination(data.total || 0, data.page || customersPage, data.limit || 15);
   } catch (err) {
     console.warn("Failed to load customers:", err);
-    if (tbody) tbody.innerHTML = `<tr><td colspan="9" style="text-align: center; color: var(--accent-red);">Error loading customers: ${err.message}</td></tr>`;
+    if (tbody) tbody.innerHTML = `<tr><td colspan="9" style="text-align: center; color: var(--accent-red);">Error loading customers: ${escapeHtml(err.message)}</td></tr>`;
   }
 }
 
@@ -838,16 +851,16 @@ async function viewCustomerDetails(customerId) {
       content.innerHTML = `
         <div class="grid-2">
           <div>
-            <p><strong>Customer ID:</strong> <code>${custId}</code></p>
-            <p><strong>Mobile:</strong> ${c.mobile}</p>
-            <p><strong>Date of Birth:</strong> ${formatFullDate(c.date_of_birth)}</p>
-            <p><strong>Employment:</strong> <span class="tag">${c.employment_type || 'salaried'}</span></p>
+            <p><strong>Customer ID:</strong> <code>${escapeHtml(custId)}</code></p>
+            <p><strong>Mobile:</strong> ${escapeHtml(c.mobile)}</p>
+            <p><strong>Date of Birth:</strong> ${escapeHtml(formatFullDate(c.date_of_birth))}</p>
+            <p><strong>Employment:</strong> <span class="tag">${escapeHtml(c.employment_type || 'salaried')}</span></p>
           </div>
           <div>
-            <p><strong>Monthly Income:</strong> <span class="text-green font-mono">${formatPaise(c.monthly_income)}</span></p>
-            <p><strong>Calculated Exposure Cap:</strong> ${formatPaise(c.monthly_income * 0.4)}</p>
-            <p><strong>Active Exposure:</strong> <span class="text-yellow font-mono">${formatPaise(exposureVal)}</span></p>
-            <p><strong>Customer Created:</strong> ${formatDateTime(c.created_at)}</p>
+            <p><strong>Monthly Income:</strong> <span class="text-green font-mono">${escapeHtml(formatPaise(c.monthly_income))}</span></p>
+            <p><strong>Calculated Exposure Cap:</strong> ${escapeHtml(formatPaise(c.monthly_income * 0.4))}</p>
+            <p><strong>Active Exposure:</strong> <span class="text-yellow font-mono">${escapeHtml(formatPaise(exposureVal))}</span></p>
+            <p><strong>Customer Created:</strong> ${escapeHtml(formatDateTime(c.created_at))}</p>
           </div>
         </div>
 
@@ -869,12 +882,12 @@ async function viewCustomerDetails(customerId) {
               const outVal = l.outstanding_balance !== undefined ? l.outstanding_balance : 0;
               return `
                 <tr>
-                  <td><code>#${lId}</code></td>
-                  <td><code>${l.order_id}</code></td>
-                  <td>${formatPaise(l.principal)}</td>
-                  <td class="${outVal > 0 ? 'text-yellow' : 'text-green'}">${formatPaise(outVal)}</td>
-                  <td><span class="badge ${l.state === 'ACTIVE_INTEREST_FREE' || l.state === 'CLOSED' ? 'badge-green' : 'badge-yellow'}">${l.state}</span></td>
-                  <td><button class="btn btn-secondary btn-sm" onclick="closeModal('customer-details-modal'); viewLoanDetails('${lId}')">Details</button></td>
+                  <td><code>#${escapeHtml(lId)}</code></td>
+                  <td><code>${escapeHtml(l.order_id)}</code></td>
+                  <td>${escapeHtml(formatPaise(l.principal))}</td>
+                  <td class="${outVal > 0 ? 'text-yellow' : 'text-green'}">${escapeHtml(formatPaise(outVal))}</td>
+                  <td><span class="badge ${l.state === 'ACTIVE_INTEREST_FREE' || l.state === 'CLOSED' ? 'badge-green' : 'badge-yellow'}">${escapeHtml(l.state)}</span></td>
+                  <td><button class="btn btn-secondary btn-sm" data-action="view-loan" data-close-modal="customer-details-modal" data-id="${escapeHtml(lId)}">Details</button></td>
                 </tr>
               `;
             }).join('')}
@@ -883,7 +896,7 @@ async function viewCustomerDetails(customerId) {
       `;
     }
   } catch (err) {
-    if (content) content.innerHTML = `<p class="text-red">Error: ${err.message}</p>`;
+    if (content) content.innerHTML = `<p class="text-red">Error: ${escapeHtml(err.message)}</p>`;
   }
 }
 
@@ -916,19 +929,19 @@ async function loadMerchants(page = 1) {
 
     tbody.innerHTML = list.map(m => `
       <tr>
-        <td><code>${m.merchant_id}</code></td>
-        <td><strong>${m.name}</strong></td>
-        <td><span class="tag">${m.category}</span></td>
-        <td>★ ${m.rating ? Number(m.rating).toFixed(1) : "4.0"}</td>
-        <td>${m.orders || 0}</td>
-        <td>${m.approvals || 0}</td>
-        <td>${formatPct(m.observed_accept)}</td>
-        <td>${m.target_min_accept}% - ${m.target_max_accept}%</td>
-        <td>${formatPaise(m.financed_amount)}</td>
-        <td class="text-green"><strong>${formatPaise(m.live_income)}</strong></td>
-        <td><span class="badge badge-green">${m.state || "ACTIVE"}</span></td>
+        <td><code>${escapeHtml(m.merchant_id)}</code></td>
+        <td><strong>${escapeHtml(m.name)}</strong></td>
+        <td><span class="tag">${escapeHtml(m.category)}</span></td>
+        <td>★ ${m.rating ? escapeHtml(Number(m.rating).toFixed(1)) : "4.0"}</td>
+        <td>${escapeHtml(m.orders || 0)}</td>
+        <td>${escapeHtml(m.approvals || 0)}</td>
+        <td>${escapeHtml(formatPct(m.observed_accept))}</td>
+        <td>${escapeHtml(m.target_min_accept)}% - ${escapeHtml(m.target_max_accept)}%</td>
+        <td>${escapeHtml(formatPaise(m.financed_amount))}</td>
+        <td class="text-green"><strong>${escapeHtml(formatPaise(m.live_income))}</strong></td>
+        <td><span class="badge badge-green">${escapeHtml(m.state || "ACTIVE")}</span></td>
         <td>
-          <button class="btn btn-secondary btn-sm" onclick="viewMerchantDetails('${m.merchant_id}')">Details</button>
+          <button class="btn btn-secondary btn-sm" data-action="view-merchant" data-id="${escapeHtml(m.merchant_id)}">Details</button>
         </td>
       </tr>
     `).join("");
@@ -936,7 +949,7 @@ async function loadMerchants(page = 1) {
     updateMerchantsPagination(data.total || 0, data.page || merchantsPage, data.limit || 15);
   } catch (err) {
     console.warn("Failed to load merchants:", err);
-    if (tbody) tbody.innerHTML = `<tr><td colspan="12" style="text-align: center; color: var(--accent-red);">Error loading merchants: ${err.message}</td></tr>`;
+    if (tbody) tbody.innerHTML = `<tr><td colspan="12" style="text-align: center; color: var(--accent-red);">Error loading merchants: ${escapeHtml(err.message)}</td></tr>`;
   }
 }
 
@@ -977,17 +990,17 @@ async function viewMerchantDetails(merchantId) {
       content.innerHTML = `
         <div class="grid-2">
           <div>
-            <p><strong>Merchant ID:</strong> <code>${m.id || m.merchant_id}</code></p>
-            <p><strong>Shop Name:</strong> ${m.name}</p>
-            <p><strong>Category:</strong> <span class="tag">${m.category}</span></p>
-            <p><strong>Rating:</strong> ★ ${m.rating ? Number(m.rating).toFixed(1) : '4.0'}</p>
+            <p><strong>Merchant ID:</strong> <code>${escapeHtml(m.id || m.merchant_id)}</code></p>
+            <p><strong>Shop Name:</strong> ${escapeHtml(m.name)}</p>
+            <p><strong>Category:</strong> <span class="tag">${escapeHtml(m.category)}</span></p>
+            <p><strong>Rating:</strong> ★ ${m.rating ? escapeHtml(Number(m.rating).toFixed(1)) : '4.0'}</p>
           </div>
           <div>
-            <p><strong>Total Orders:</strong> ${m.orders || m.orders_count || 0}</p>
-            <p><strong>Approvals:</strong> ${m.approvals || m.approvals_count || 0}</p>
-            <p><strong>Loans Funded:</strong> ${m.loans || m.loans_count || 0}</p>
-            <p><strong>Platform MDR Income (4%):</strong> <span class="text-green font-mono">${formatPaise(m.mdr_income !== undefined ? m.mdr_income : m.live_income * 0.04)}</span></p>
-            <p><strong>Shop Net Payout:</strong> <span class="text-blue font-mono">${formatPaise(m.live_income)}</span></p>
+            <p><strong>Total Orders:</strong> ${escapeHtml(m.orders || m.orders_count || 0)}</p>
+            <p><strong>Approvals:</strong> ${escapeHtml(m.approvals || m.approvals_count || 0)}</p>
+            <p><strong>Loans Funded:</strong> ${escapeHtml(m.loans || m.loans_count || 0)}</p>
+            <p><strong>Platform MDR Income (4%):</strong> <span class="text-green font-mono">${escapeHtml(formatPaise(m.mdr_income !== undefined ? m.mdr_income : m.live_income * 0.04))}</span></p>
+            <p><strong>Shop Net Payout:</strong> <span class="text-blue font-mono">${escapeHtml(formatPaise(m.live_income))}</span></p>
           </div>
         </div>
 
@@ -1006,12 +1019,12 @@ async function viewMerchantDetails(merchantId) {
           <tbody>
             ${orders.length === 0 ? '<tr><td colspan="6" style="text-align: center; color: var(--text-muted);">No orders recorded for this merchant</td></tr>' : orders.map(o => `
               <tr>
-                <td><code>${o.order_id}</code></td>
-                <td><code>${o.customer_id}</code></td>
-                <td>${formatPaise(o.amount)}</td>
-                <td><span class="badge ${(o.status === 'FUNDED' || o.status === 'ACCEPTED') ? 'badge-green' : 'badge-blue'}">${o.status}</span></td>
-                <td>${formatDateTime(o.created_at)}</td>
-                <td><button class="btn btn-secondary btn-sm" onclick="closeModal('merchant-details-modal'); inspectOrder('${o.order_id}')">Inspect</button></td>
+                <td><code>${escapeHtml(o.order_id)}</code></td>
+                <td><code>${escapeHtml(o.customer_id)}</code></td>
+                <td>${escapeHtml(formatPaise(o.amount))}</td>
+                <td><span class="badge ${(o.status === 'FUNDED' || o.status === 'ACCEPTED') ? 'badge-green' : 'badge-blue'}">${escapeHtml(o.status)}</span></td>
+                <td>${escapeHtml(formatDateTime(o.created_at))}</td>
+                <td><button class="btn btn-secondary btn-sm" data-action="inspect-order" data-close-modal="merchant-details-modal" data-id="${escapeHtml(o.order_id)}">Inspect</button></td>
               </tr>
             `).join('')}
           </tbody>
@@ -1019,7 +1032,7 @@ async function viewMerchantDetails(merchantId) {
       `;
     }
   } catch (err) {
-    if (content) content.innerHTML = `<p class="text-red">Error: ${err.message}</p>`;
+    if (content) content.innerHTML = `<p class="text-red">Error: ${escapeHtml(err.message)}</p>`;
   }
 }
 
@@ -1052,24 +1065,24 @@ async function loadRepayments(page = 1) {
 
       return `
         <tr>
-          <td><code>${pmtId}</code></td>
-          <td><code>${p.installment_id || "-"}</code></td>
-          <td><a href="#" onclick="viewLoanDetails('${p.loan_id}'); return false;">#${p.loan_id}</a></td>
-          <td>#${seq}</td>
-          <td>${p.attempt_number || p.attempt || 1}</td>
-          <td class="text-green"><strong>${formatPaise(amt)}</strong></td>
-          <td>${formatFullDate(p.due_date)}</td>
-          <td>${formatPaise(p.principal_due || 0)}</td>
-          <td>${formatPaise(p.interest_due || 0)}</td>
-          <td><span class="badge ${status === 'PAID' || status === 'SUCCESS' ? 'badge-green' : 'badge-red'}">${status}</span></td>
-          <td>${formatDateTime(p.created_at)}</td>
+          <td><code>${escapeHtml(pmtId)}</code></td>
+          <td><code>${escapeHtml(p.installment_id || "-")}</code></td>
+          <td><a href="#" data-action="view-loan" data-id="${escapeHtml(p.loan_id)}">#${escapeHtml(p.loan_id)}</a></td>
+          <td>#${escapeHtml(seq)}</td>
+          <td>${escapeHtml(p.attempt_number || p.attempt || 1)}</td>
+          <td class="text-green"><strong>${escapeHtml(formatPaise(amt))}</strong></td>
+          <td>${escapeHtml(formatFullDate(p.due_date))}</td>
+          <td>${escapeHtml(formatPaise(p.principal_due || 0))}</td>
+          <td>${escapeHtml(formatPaise(p.interest_due || 0))}</td>
+          <td><span class="badge ${status === 'PAID' || status === 'SUCCESS' ? 'badge-green' : 'badge-red'}">${escapeHtml(status)}</span></td>
+          <td>${escapeHtml(formatDateTime(p.created_at))}</td>
         </tr>
       `;
     }).join("");
 
     updateRepaymentsPagination(data.total || 0, data.page || repaymentsPage, data.limit || 15);
   } catch (err) {
-    if (tbody) tbody.innerHTML = `<tr><td colspan="11" style="text-align: center; color: var(--accent-red);">Error: ${err.message}</td></tr>`;
+    if (tbody) tbody.innerHTML = `<tr><td colspan="11" style="text-align: center; color: var(--accent-red);">Error: ${escapeHtml(err.message)}</td></tr>`;
   }
 }
 
@@ -1107,21 +1120,21 @@ async function loadReturns(page = 1) {
 
     tbody.innerHTML = data.returns.map(r => `
       <tr>
-        <td><code>${r.return_id || r.id}</code></td>
-        <td><a href="#" onclick="viewLoanDetails('${r.loan_id}'); return false;">#${r.loan_id}</a></td>
-        <td><code>${r.order_id}</code></td>
-        <td><code>${r.merchant_id}</code></td>
-        <td><code>${r.customer_id}</code></td>
-        <td class="text-blue"><strong>${formatPaise(r.return_amount || r.amount)}</strong></td>
-        <td>${formatPaise(r.principal_reduced || 0)}</td>
-        <td>${formatPaise(r.excess_refund || 0)}</td>
-        <td>${formatDateTime(r.created_at)}</td>
+        <td><code>${escapeHtml(r.return_id || r.id)}</code></td>
+        <td><a href="#" data-action="view-loan" data-id="${escapeHtml(r.loan_id)}">#${escapeHtml(r.loan_id)}</a></td>
+        <td><code>${escapeHtml(r.order_id)}</code></td>
+        <td><code>${escapeHtml(r.merchant_id)}</code></td>
+        <td><code>${escapeHtml(r.customer_id)}</code></td>
+        <td class="text-blue"><strong>${escapeHtml(formatPaise(r.return_amount || r.amount))}</strong></td>
+        <td>${escapeHtml(formatPaise(r.principal_reduced || 0))}</td>
+        <td>${escapeHtml(formatPaise(r.excess_refund || 0))}</td>
+        <td>${escapeHtml(formatDateTime(r.created_at))}</td>
       </tr>
     `).join("");
 
     updateReturnsPagination(data.total || 0, data.page || returnsPage, data.limit || 15);
   } catch (err) {
-    if (tbody) tbody.innerHTML = `<tr><td colspan="9" style="text-align: center; color: var(--accent-red);">Error: ${err.message}</td></tr>`;
+    if (tbody) tbody.innerHTML = `<tr><td colspan="9" style="text-align: center; color: var(--accent-red);">Error: ${escapeHtml(err.message)}</td></tr>`;
   }
 }
 
@@ -1160,15 +1173,15 @@ async function loadLedgerAccounts() {
 
     tbody.innerHTML = data.accounts.map(a => `
       <tr>
-        <td><strong>${a.account_type}</strong></td>
-        <td>${a.owners_count || a.distinct_owners || 1}</td>
-        <td>${formatPaise(a.total_debit)}</td>
-        <td>${formatPaise(a.total_credit)}</td>
-        <td class="${a.net_balance >= 0 ? 'text-green' : 'text-yellow'}"><strong>${formatPaise(a.net_balance)}</strong></td>
+        <td><strong>${escapeHtml(a.account_type)}</strong></td>
+        <td>${escapeHtml(a.owners_count || a.distinct_owners || 1)}</td>
+        <td>${escapeHtml(formatPaise(a.total_debit))}</td>
+        <td>${escapeHtml(formatPaise(a.total_credit))}</td>
+        <td class="${a.net_balance >= 0 ? 'text-green' : 'text-yellow'}"><strong>${escapeHtml(formatPaise(a.net_balance))}</strong></td>
       </tr>
     `).join("");
   } catch (err) {
-    if (tbody) tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; color: var(--accent-red);">Error: ${err.message}</td></tr>`;
+    if (tbody) tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; color: var(--accent-red);">Error: ${escapeHtml(err.message)}</td></tr>`;
   }
 }
 
@@ -1194,20 +1207,20 @@ async function loadLedgerPostings(page = 1) {
         if (e.debit > 0) {
           return `
             <div style="font-family: var(--font-mono); font-size: 11px;">
-              <span class="text-blue">DR</span> <code>${e.owner_id || e.account_id}</code> (${e.account_type}): <strong>${formatPaise(e.debit)}</strong>
+              <span class="text-blue">DR</span> <code>${escapeHtml(e.owner_id || e.account_id)}</code> (${escapeHtml(e.account_type)}): <strong>${escapeHtml(formatPaise(e.debit))}</strong>
             </div>
           `;
         } else if (e.credit > 0) {
           return `
             <div style="font-family: var(--font-mono); font-size: 11px;">
-              <span class="text-green">CR</span> <code>${e.owner_id || e.account_id}</code> (${e.account_type}): <strong>${formatPaise(e.credit)}</strong>
+              <span class="text-green">CR</span> <code>${escapeHtml(e.owner_id || e.account_id)}</code> (${escapeHtml(e.account_type)}): <strong>${escapeHtml(formatPaise(e.credit))}</strong>
             </div>
           `;
         } else {
           return `
             <div style="font-family: var(--font-mono); font-size: 11px;">
               ${e.direction === 'DEBIT' ? '<span class="text-blue">DR</span>' : '<span class="text-green">CR</span>'}
-              <code>${e.account_id || e.owner_id}</code> (${e.account_type}): <strong>${formatPaise(e.amount || 0)}</strong>
+              <code>${escapeHtml(e.account_id || e.owner_id)}</code> (${escapeHtml(e.account_type)}): <strong>${escapeHtml(formatPaise(e.amount || 0))}</strong>
             </div>
           `;
         }
@@ -1215,10 +1228,10 @@ async function loadLedgerPostings(page = 1) {
 
       return `
         <tr>
-          <td><code>${p.posting_id || p.id}</code></td>
-          <td><code>${p.idempotency_key}</code></td>
-          <td>${p.description}</td>
-          <td>${formatDateTime(p.created_at)}</td>
+          <td><code>${escapeHtml(p.posting_id || p.id)}</code></td>
+          <td><code>${escapeHtml(p.idempotency_key)}</code></td>
+          <td>${escapeHtml(p.description)}</td>
+          <td>${escapeHtml(formatDateTime(p.created_at))}</td>
           <td>${entriesHtml}</td>
         </tr>
       `;
@@ -1226,7 +1239,7 @@ async function loadLedgerPostings(page = 1) {
 
     updatePostingsPagination(data.total || 0, data.page || postingsPage, data.limit || 15);
   } catch (err) {
-    if (tbody) tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; color: var(--accent-red);">Error: ${err.message}</td></tr>`;
+    if (tbody) tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; color: var(--accent-red);">Error: ${escapeHtml(err.message)}</td></tr>`;
   }
 }
 
@@ -1266,12 +1279,12 @@ async function loadDiagnostics() {
         return `
           <div class="card card-sm">
             <div class="card-header">
-              <h4>${s.name}</h4>
-              <span class="badge ${isUp ? 'badge-green' : 'badge-red'}">${s.status}</span>
+              <h4>${escapeHtml(s.name)}</h4>
+              <span class="badge ${isUp ? 'badge-green' : 'badge-red'}">${escapeHtml(s.status)}</span>
             </div>
-            <p><strong>Latency:</strong> ${s.latency_p50 || "1ms"}</p>
-            <p><strong>Error Rate:</strong> ${s.error_rate || "0.0%"}</p>
-            <span class="subtext">Checked: ${s.last_checked || "just now"}</span>
+            <p><strong>Latency:</strong> ${escapeHtml(s.latency_p50 || "1ms")}</p>
+            <p><strong>Error Rate:</strong> ${escapeHtml(s.error_rate || "0.0%")}</p>
+            <span class="subtext">Checked: ${escapeHtml(s.last_checked || "just now")}</span>
           </div>
         `;
       }).join("");
@@ -1287,12 +1300,12 @@ async function loadDiagnostics() {
 
         return `
           <tr>
-            <td><strong>${db.name}</strong></td>
-            <td><span class="badge ${db.status === 'CONNECTED' ? 'badge-green' : 'badge-red'}">${db.status}</span></td>
-            <td>${tot} / ${db.max_connections || 25}</td>
-            <td><span class="text-blue">${act}</span></td>
-            <td>${idl}</td>
-            <td>${lat}ms</td>
+            <td><strong>${escapeHtml(db.name)}</strong></td>
+            <td><span class="badge ${db.status === 'CONNECTED' ? 'badge-green' : 'badge-red'}">${escapeHtml(db.status)}</span></td>
+            <td>${escapeHtml(tot)} / ${escapeHtml(db.max_connections || 25)}</td>
+            <td><span class="text-blue">${escapeHtml(act)}</span></td>
+            <td>${escapeHtml(idl)}</td>
+            <td>${escapeHtml(lat)}ms</td>
           </tr>
         `;
       }).join("");
@@ -1542,12 +1555,12 @@ async function loadJobHistory() {
       const durationSec = j.completed_at ? Math.round((new Date(j.completed_at) - new Date(j.started_at)) / 1000) + "s" : "running";
       return `
         <tr>
-          <td><code>${j.id}</code></td>
-          <td><strong>${j.type}</strong></td>
-          <td><span class="badge ${statusClass}">${j.status}</span></td>
-          <td><code>${JSON.stringify(j.params || {})}</code></td>
-          <td>${formatDateTime(j.started_at)}</td>
-          <td>${durationSec}</td>
+          <td><code>${escapeHtml(j.id)}</code></td>
+          <td><strong>${escapeHtml(j.type)}</strong></td>
+          <td><span class="badge ${statusClass}">${escapeHtml(j.status)}</span></td>
+          <td><code>${escapeHtml(JSON.stringify(j.params || {}))}</code></td>
+          <td>${escapeHtml(formatDateTime(j.started_at))}</td>
+          <td>${escapeHtml(durationSec)}</td>
         </tr>
       `;
     }).join("");
@@ -1605,19 +1618,19 @@ async function inspectOrder(orderID) {
     
     const loanSpan = document.getElementById("insp-loan-id");
     if (loanSpan) {
-      loanSpan.innerHTML = data.loan_id ? `<a href="#" onclick="viewLoanDetails('${data.loan_id}'); return false;">#${data.loan_id}</a>` : "-";
+      loanSpan.innerHTML = data.loan_id ? `<a href="#" data-action="view-loan" data-id="${escapeHtml(data.loan_id)}">#${escapeHtml(data.loan_id)}</a>` : "-";
     }
     document.getElementById("insp-loan-state").textContent = data.loan_state || "-";
     document.getElementById("insp-status").textContent = data.status || "-";
 
     const tUl = document.getElementById("insp-timeline");
     if (tUl) {
-      tUl.innerHTML = (data.timeline || []).map(t => `<li>${t}</li>`).join("");
+      tUl.innerHTML = (data.timeline || []).map(t => `<li>${escapeHtml(t)}</li>`).join("");
     }
     const pUl = document.getElementById("insp-postings");
     if (pUl) {
       pUl.innerHTML = (data.postings && data.postings.length > 0)
-        ? data.postings.map(p => `<li><code>${p}</code></li>`).join("")
+        ? data.postings.map(p => `<li><code>${escapeHtml(p)}</code></li>`).join("")
         : "<li>No ledger postings for this journey.</li>";
     }
   } catch (err) {
@@ -1640,11 +1653,11 @@ function renderControlLogs(logs) {
     const statusClass = isSuccess ? "badge-green" : "badge-red";
     return `
       <tr>
-        <td><code>${l.timestamp ? new Date(l.timestamp).toLocaleTimeString() : "-"}</code></td>
-        <td><strong>${l.action}</strong></td>
-        <td><code>${l.target}</code></td>
-        <td><span class="badge ${statusClass}">${l.status}</span></td>
-        <td>${l.message || ""}</td>
+        <td><code>${l.timestamp ? escapeHtml(new Date(l.timestamp).toLocaleTimeString()) : "-"}</code></td>
+        <td><strong>${escapeHtml(l.action)}</strong></td>
+        <td><code>${escapeHtml(l.target)}</code></td>
+        <td><span class="badge ${statusClass}">${escapeHtml(l.status)}</span></td>
+        <td>${escapeHtml(l.message || "")}</td>
       </tr>
     `;
   }).join("");
