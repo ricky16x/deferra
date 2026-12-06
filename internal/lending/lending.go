@@ -64,6 +64,8 @@ var (
 	ErrReturnConflict      = errors.New("lending: return_id conflict")
 	ErrReturnExceedsCap    = errors.New("lending: return amount exceeds returnable balance")
 	ErrInvalidReturn       = errors.New("lending: invalid return")
+	ErrOfferOrderMismatch  = errors.New("lending: offer does not belong to specified order")
+	ErrOrderIDRequired     = errors.New("lending: order_id is required")
 )
 
 // Merchant model
@@ -486,6 +488,16 @@ func (c *DirectLedgerClient) PostReturn(ctx context.Context, key string, custome
 	return err
 }
 
+type ReturnLedgerInfo struct {
+	CustomerID       string
+	MerchantID       string
+	PrincipalReduced money.Money
+	ExcessRefund     money.Money
+	Clawback         money.Money
+	MDRReversal      money.Money
+	AlreadyProcessed bool
+}
+
 // Store abstracts lending_db persistence
 type Store interface {
 	CreateMerchant(ctx context.Context, m Merchant) error
@@ -513,7 +525,7 @@ type Store interface {
 	CommitExposureIncrease(ctx context.Context, customerID string, amount money.Money) error
 	ReduceExposure(ctx context.Context, customerID string, amount money.Money) error
 	ReserveFunding(ctx context.Context, customerID, orderID, offerID string, pendingLoan Loan, exposureCap money.Money) (*Loan, error)
-	ProcessReturnTx(ctx context.Context, loanID int64, req ProcessReturnRequest, now time.Time, postLedger func(customerID, merchantID string, P, E, clawback, mdrReversal money.Money) error) (*ProcessReturnResponse, error)
+	ProcessReturnTx(ctx context.Context, loanID int64, req ProcessReturnRequest, now time.Time) (*ProcessReturnResponse, *ReturnLedgerInfo, error)
 
 	CreateInstallments(ctx context.Context, installments []Installment) error
 	GetDueInstallments(ctx context.Context, asOf time.Time) ([]Installment, error)
@@ -985,52 +997,14 @@ func (s *PGStore) ProcessReturnTx(
 	loanID int64,
 	req ProcessReturnRequest,
 	now time.Time,
-	postLedger func(customerID, merchantID string, P, E, clawback, mdrReversal money.Money) error,
-) (*ProcessReturnResponse, error) {
+) (*ProcessReturnResponse, *ReturnLedgerInfo, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer tx.Rollback(ctx)
 
-	// 1. Idempotency check inside transaction
-	var existing Return
-	var exAmt, exPRed, exERef int64
-	err = tx.QueryRow(ctx, `
-		SELECT id, return_id, loan_id, amount, principal_reduced, excess_refund, source, created_at
-		FROM returns
-		WHERE return_id = $1
-		FOR UPDATE
-	`, req.ReturnID).Scan(&existing.ID, &existing.ReturnID, &existing.LoanID, &exAmt, &exPRed, &exERef, &existing.Source, &existing.CreatedAt)
-	if err == nil {
-		existing.Amount = money.Money(exAmt)
-		existing.PrincipalReduced = money.Money(exPRed)
-		existing.ExcessRefund = money.Money(exERef)
-		if existing.LoanID != loanID {
-			return nil, fmt.Errorf("%w: return_id %s belongs to a different loan", ErrReturnConflict, req.ReturnID)
-		}
-		if existing.Amount != req.Amount {
-			return nil, fmt.Errorf("%w: return_id %s already processed with a different amount", ErrReturnConflict, req.ReturnID)
-		}
-		var loanPrincipal int64
-		var loanState string
-		if err := tx.QueryRow(ctx, `SELECT principal, state FROM loans WHERE id = $1`, existing.LoanID).Scan(&loanPrincipal, &loanState); err != nil {
-			return nil, fmt.Errorf("get loan for return: %w", err)
-		}
-		return &ProcessReturnResponse{
-			ReturnID:         existing.ReturnID,
-			LoanID:           existing.LoanID,
-			Amount:           existing.Amount,
-			PrincipalReduced: existing.PrincipalReduced,
-			ExcessRefund:     existing.ExcessRefund,
-			NewPrincipal:     money.Money(loanPrincipal),
-			LoanState:        loanState,
-		}, nil
-	} else if !errors.Is(err, pgx.ErrNoRows) {
-		return nil, fmt.Errorf("check return: %w", err)
-	}
-
-	// 2. Lock loan row
+	// 1. Lock loan row FIRST so concurrent retries serialize before checking returns
 	var loan Loan
 	var principal, downPayment, mdr int64
 	var rateBps int
@@ -1048,25 +1022,59 @@ func (s *PGStore) ProcessReturnTx(
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrLoanNotFound
+			return nil, nil, ErrLoanNotFound
 		}
-		return nil, err
+		return nil, nil, err
 	}
 	loan.Principal = money.Money(principal)
 	loan.DownPayment = money.Money(downPayment)
 	loan.MDR = money.Money(mdr)
 	loan.AnnualRateBps = money.RateBps(rateBps)
 
-	if loan.State != StateActiveInterestFree && loan.State != StateActiveEMI && loan.State != StateDelinquent {
-		return nil, fmt.Errorf("%w: loan is in state %s and cannot accept returns", ErrInvalidReturn, loan.State)
+	// 2. Idempotency check inside the loan lock
+	var existing Return
+	var exAmt, exPRed, exERef int64
+	err = tx.QueryRow(ctx, `
+		SELECT id, return_id, loan_id, amount, principal_reduced, excess_refund, source, created_at
+		FROM returns
+		WHERE return_id = $1
+	`, req.ReturnID).Scan(&existing.ID, &existing.ReturnID, &existing.LoanID, &exAmt, &exPRed, &exERef, &existing.Source, &existing.CreatedAt)
+	if err == nil {
+		existing.Amount = money.Money(exAmt)
+		existing.PrincipalReduced = money.Money(exPRed)
+		existing.ExcessRefund = money.Money(exERef)
+		if existing.LoanID != loanID {
+			return nil, nil, fmt.Errorf("%w: return_id %s belongs to a different loan", ErrReturnConflict, req.ReturnID)
+		}
+		if existing.Amount != req.Amount {
+			return nil, nil, fmt.Errorf("%w: return_id %s already processed with a different amount", ErrReturnConflict, req.ReturnID)
+		}
+		return &ProcessReturnResponse{
+			ReturnID:         existing.ReturnID,
+			LoanID:           existing.LoanID,
+			Amount:           existing.Amount,
+			PrincipalReduced: existing.PrincipalReduced,
+			ExcessRefund:     existing.ExcessRefund,
+			NewPrincipal:     loan.Principal,
+			LoanState:        loan.State,
+		}, &ReturnLedgerInfo{AlreadyProcessed: true}, nil
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil, fmt.Errorf("check return: %w", err)
+	}
+
+	if loan.State != StateActiveInterestFree && loan.State != StateActiveEMI && loan.State != StateDelinquent && loan.State != StateClosed {
+		return nil, nil, fmt.Errorf("%w: loan is in state %s and cannot accept returns", ErrInvalidReturn, loan.State)
 	}
 
 	// 3. Determine current outstanding principal (locking unpaid installments if converted)
 	var pCurr money.Money
 	var unpaidInsts []Installment
-	if loan.State == StateActiveInterestFree {
+	switch loan.State {
+	case StateActiveInterestFree:
 		pCurr = loan.Principal
-	} else {
+	case StateClosed:
+		pCurr = 0
+	default:
 		rows, err := tx.Query(ctx, `
 			SELECT id, loan_id, seq, due_date, principal_due, interest_due, status, late_fee_charged, source
 			FROM installments
@@ -1075,14 +1083,14 @@ func (s *PGStore) ProcessReturnTx(
 			FOR UPDATE
 		`, loan.ID)
 		if err != nil {
-			return nil, fmt.Errorf("get installments: %w", err)
+			return nil, nil, fmt.Errorf("get installments: %w", err)
 		}
 		for rows.Next() {
 			var inst Installment
 			var pDue, iDue int64
 			if err := rows.Scan(&inst.ID, &inst.LoanID, &inst.Seq, &inst.DueDate, &pDue, &iDue, &inst.Status, &inst.LateFeeCharged, &inst.Source); err != nil {
 				rows.Close()
-				return nil, fmt.Errorf("scan installment: %w", err)
+				return nil, nil, fmt.Errorf("scan installment: %w", err)
 			}
 			inst.PrincipalDue = money.Money(pDue)
 			inst.InterestDue = money.Money(iDue)
@@ -1094,28 +1102,25 @@ func (s *PGStore) ProcessReturnTx(
 		rows.Close()
 	}
 
-	// 4. Cap return amount at original financed principal minus prior returns
+	// 4. Cap return amount at original order amount minus prior returns
 	var totalReturned int64
 	if err := tx.QueryRow(ctx, `SELECT COALESCE(SUM(amount), 0) FROM returns WHERE loan_id = $1`, loan.ID).Scan(&totalReturned); err != nil {
-		return nil, fmt.Errorf("sum prior returns: %w", err)
+		return nil, nil, fmt.Errorf("sum prior returns: %w", err)
 	}
 	var orderAmount int64
-	var originalFinanced money.Money
+	var originalOrderAmount money.Money
 	if err := tx.QueryRow(ctx, `SELECT amount FROM orders WHERE order_id = $1`, loan.OrderID).Scan(&orderAmount); err == nil && orderAmount > 0 {
-		originalFinanced = money.Money(orderAmount) - loan.DownPayment
-		if originalFinanced < 0 {
-			originalFinanced = 0
-		}
+		originalOrderAmount = money.Money(orderAmount)
 	} else {
-		originalFinanced = pCurr + money.Money(totalReturned)
+		originalOrderAmount = pCurr + loan.DownPayment + money.Money(totalReturned)
 	}
-	maxReturnable := originalFinanced - money.Money(totalReturned)
+	maxReturnable := originalOrderAmount - money.Money(totalReturned)
 	if maxReturnable < 0 {
 		maxReturnable = 0
 	}
 	R := req.Amount
 	if R > maxReturnable {
-		return nil, fmt.Errorf("%w: return amount %d exceeds remaining returnable amount %d", ErrReturnExceedsCap, R, maxReturnable)
+		return nil, nil, fmt.Errorf("%w: return amount %d exceeds remaining returnable amount %d", ErrReturnExceedsCap, R, maxReturnable)
 	}
 
 	// 5. Compute P, E, MDR reversal, clawback
@@ -1129,34 +1134,29 @@ func (s *PGStore) ProcessReturnTx(
 	}
 	mdrReversal, clawback, err := money.ComputeMDR(R, 400)
 	if err != nil {
-		return nil, fmt.Errorf("compute mdr reversal: %w", err)
+		return nil, nil, fmt.Errorf("compute mdr reversal: %w", err)
 	}
 
-	// 6. Post to ledger before committing DB mutations
-	if err := postLedger(loan.CustomerID, loan.MerchantID, P, E, clawback, mdrReversal); err != nil {
-		return nil, fmt.Errorf("ledger return posting failed: %w", err)
-	}
-
-	// 7. Insert return record
+	// 6. Insert return record
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO returns (return_id, loan_id, amount, principal_reduced, excess_refund, source, created_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7)
 	`, req.ReturnID, loan.ID, int64(R), int64(P), int64(E), "run", now); err != nil {
-		return nil, fmt.Errorf("save return: %w", err)
+		return nil, nil, fmt.Errorf("save return: %w", err)
 	}
 
-	// 8. Reduce customer exposure
+	// 7. Reduce customer exposure
 	if P > 0 {
 		if _, err := tx.Exec(ctx, `
 			UPDATE customer_exposure
 			SET outstanding_principal = GREATEST(0, outstanding_principal - $1), updated_at = NOW()
 			WHERE customer_id = $2
 		`, int64(P), loan.CustomerID); err != nil {
-			return nil, fmt.Errorf("reduce exposure: %w", err)
+			return nil, nil, fmt.Errorf("reduce exposure: %w", err)
 		}
 	}
 
-	// 9. Update loan, installments, and outbox atomically
+	// 8. Update loan, installments, and outbox atomically
 	newPrincipal, newState, outboxPayload, updatedInsts := computeReturnStateAndEvent(&loan, unpaidInsts, R, P, pCurr, req.ReturnID, now)
 	if len(updatedInsts) > 0 {
 		for _, inst := range updatedInsts {
@@ -1165,30 +1165,37 @@ func (s *PGStore) ProcessReturnTx(
 				SET principal_due = $1, interest_due = $2, status = $3, late_fee_charged = $4
 				WHERE id = $5
 			`, int64(inst.PrincipalDue), int64(inst.InterestDue), inst.Status, inst.LateFeeCharged, inst.ID); err != nil {
-				return nil, fmt.Errorf("update installment: %w", err)
+				return nil, nil, fmt.Errorf("update installment: %w", err)
 			}
 		}
 	}
 	if _, err := tx.Exec(ctx, `UPDATE loans SET principal = $1, state = $2 WHERE id = $3`, int64(newPrincipal), newState, loan.ID); err != nil {
-		return nil, fmt.Errorf("update loan: %w", err)
+		return nil, nil, fmt.Errorf("update loan: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO outbox (topic, event_key, payload) VALUES ($1, $2, $3)`, "loan.events", fmt.Sprintf("%d", loan.ID), outboxPayload); err != nil {
-		return nil, fmt.Errorf("insert outbox: %w", err)
+		return nil, nil, fmt.Errorf("insert outbox: %w", err)
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	return &ProcessReturnResponse{
-		ReturnID:         req.ReturnID,
-		LoanID:           loan.ID,
-		Amount:           R,
-		PrincipalReduced: P,
-		ExcessRefund:     E,
-		NewPrincipal:     newPrincipal,
-		LoanState:        newState,
-	}, nil
+			ReturnID:         req.ReturnID,
+			LoanID:           loan.ID,
+			Amount:           R,
+			PrincipalReduced: P,
+			ExcessRefund:     E,
+			NewPrincipal:     newPrincipal,
+			LoanState:        newState,
+		}, &ReturnLedgerInfo{
+			CustomerID:       loan.CustomerID,
+			MerchantID:       loan.MerchantID,
+			PrincipalReduced: P,
+			ExcessRefund:     E,
+			Clawback:         clawback,
+			MDRReversal:      mdrReversal,
+		}, nil
 }
 
 func (s *PGStore) GetOutboxEvents(ctx context.Context, topic string) ([]OutboxEvent, error) {
@@ -1713,21 +1720,21 @@ func (m *MemStore) ProcessReturnTx(
 	loanID int64,
 	req ProcessReturnRequest,
 	now time.Time,
-	postLedger func(customerID, merchantID string, P, E, clawback, mdrReversal money.Money) error,
-) (*ProcessReturnResponse, error) {
+) (*ProcessReturnResponse, *ReturnLedgerInfo, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	loan, ok := m.loans[loanID]
+	if !ok {
+		return nil, nil, ErrLoanNotFound
+	}
+
 	if existing, ok := m.returns[req.ReturnID]; ok {
 		if existing.LoanID != loanID {
-			return nil, fmt.Errorf("%w: return_id %s belongs to a different loan", ErrReturnConflict, req.ReturnID)
+			return nil, nil, fmt.Errorf("%w: return_id %s belongs to a different loan", ErrReturnConflict, req.ReturnID)
 		}
 		if existing.Amount != req.Amount {
-			return nil, fmt.Errorf("%w: return_id %s already processed with a different amount", ErrReturnConflict, req.ReturnID)
-		}
-		loan, ok := m.loans[existing.LoanID]
-		if !ok {
-			return nil, ErrLoanNotFound
+			return nil, nil, fmt.Errorf("%w: return_id %s already processed with a different amount", ErrReturnConflict, req.ReturnID)
 		}
 		return &ProcessReturnResponse{
 			ReturnID:         existing.ReturnID,
@@ -1737,22 +1744,21 @@ func (m *MemStore) ProcessReturnTx(
 			ExcessRefund:     existing.ExcessRefund,
 			NewPrincipal:     loan.Principal,
 			LoanState:        loan.State,
-		}, nil
+		}, &ReturnLedgerInfo{AlreadyProcessed: true}, nil
 	}
 
-	loan, ok := m.loans[loanID]
-	if !ok {
-		return nil, ErrLoanNotFound
-	}
-	if loan.State != StateActiveInterestFree && loan.State != StateActiveEMI && loan.State != StateDelinquent {
-		return nil, fmt.Errorf("%w: loan is in state %s and cannot accept returns", ErrInvalidReturn, loan.State)
+	if loan.State != StateActiveInterestFree && loan.State != StateActiveEMI && loan.State != StateDelinquent && loan.State != StateClosed {
+		return nil, nil, fmt.Errorf("%w: loan is in state %s and cannot accept returns", ErrInvalidReturn, loan.State)
 	}
 
 	var pCurr money.Money
 	var unpaidInsts []Installment
-	if loan.State == StateActiveInterestFree {
+	switch loan.State {
+	case StateActiveInterestFree:
 		pCurr = loan.Principal
-	} else {
+	case StateClosed:
+		pCurr = 0
+	default:
 		var loanInsts []Installment
 		for _, inst := range m.installments {
 			if inst.LoanID == loan.ID {
@@ -1776,22 +1782,19 @@ func (m *MemStore) ProcessReturnTx(
 			totalReturned += r.Amount
 		}
 	}
-	var originalFinanced money.Money
+	var originalOrderAmount money.Money
 	if ord, ok := m.orders[loan.OrderID]; ok && ord.Amount > 0 {
-		originalFinanced = ord.Amount - loan.DownPayment
-		if originalFinanced < 0 {
-			originalFinanced = 0
-		}
+		originalOrderAmount = ord.Amount
 	} else {
-		originalFinanced = pCurr + totalReturned
+		originalOrderAmount = pCurr + loan.DownPayment + totalReturned
 	}
-	maxReturnable := originalFinanced - totalReturned
+	maxReturnable := originalOrderAmount - totalReturned
 	if maxReturnable < 0 {
 		maxReturnable = 0
 	}
 	R := req.Amount
 	if R > maxReturnable {
-		return nil, fmt.Errorf("%w: return amount %d exceeds remaining returnable amount %d", ErrReturnExceedsCap, R, maxReturnable)
+		return nil, nil, fmt.Errorf("%w: return amount %d exceeds remaining returnable amount %d", ErrReturnExceedsCap, R, maxReturnable)
 	}
 
 	var P, E money.Money
@@ -1804,11 +1807,7 @@ func (m *MemStore) ProcessReturnTx(
 	}
 	mdrReversal, clawback, err := money.ComputeMDR(R, 400)
 	if err != nil {
-		return nil, fmt.Errorf("compute mdr reversal: %w", err)
-	}
-
-	if err := postLedger(loan.CustomerID, loan.MerchantID, P, E, clawback, mdrReversal); err != nil {
-		return nil, fmt.Errorf("ledger return posting failed: %w", err)
+		return nil, nil, fmt.Errorf("compute mdr reversal: %w", err)
 	}
 
 	rCopy := Return{
@@ -1849,14 +1848,21 @@ func (m *MemStore) ProcessReturnTx(
 	m.nextEventID++
 
 	return &ProcessReturnResponse{
-		ReturnID:         req.ReturnID,
-		LoanID:           loan.ID,
-		Amount:           R,
-		PrincipalReduced: P,
-		ExcessRefund:     E,
-		NewPrincipal:     newPrincipal,
-		LoanState:        newState,
-	}, nil
+			ReturnID:         req.ReturnID,
+			LoanID:           loan.ID,
+			Amount:           R,
+			PrincipalReduced: P,
+			ExcessRefund:     E,
+			NewPrincipal:     newPrincipal,
+			LoanState:        newState,
+		}, &ReturnLedgerInfo{
+			CustomerID:       loan.CustomerID,
+			MerchantID:       loan.MerchantID,
+			PrincipalReduced: P,
+			ExcessRefund:     E,
+			Clawback:         clawback,
+			MDRReversal:      mdrReversal,
+		}, nil
 }
 
 func (m *MemStore) GetOutboxEvents(_ context.Context, topic string) ([]OutboxEvent, error) {
@@ -2098,9 +2104,24 @@ type AcceptOfferResponse struct {
 // 1. Validate offer & lock exposure, write PENDING_FUNDING loan in lending_db
 // 2. Post disbursement entries to ledger-service with key "loan_{id}:disburse"
 // 3. Mark loan ACTIVE_INTEREST_FREE and write loan.created event to outbox
+func acceptOfferResponseFromLoan(l *Loan) *AcceptOfferResponse {
+	return &AcceptOfferResponse{
+		LoanID:           l.ID,
+		OrderID:          l.OrderID,
+		CustomerID:       l.CustomerID,
+		Principal:        l.Principal,
+		DownPayment:      l.DownPayment,
+		State:            l.State,
+		InterestFreeDays: l.FreeDays,
+		FreeEndDate:      l.FreeEndDate.Format("2006-01-02"),
+		TenorMonths:      l.TenorMonths,
+		AnnualRateBps:    l.AnnualRateBps,
+	}
+}
+
 func (s *Service) AcceptOffer(ctx context.Context, offerID string, req AcceptOfferRequest) (*AcceptOfferResponse, error) {
 	if strings.TrimSpace(req.OrderID) == "" {
-		return nil, errors.New("order_id is required")
+		return nil, ErrOrderIDRequired
 	}
 
 	offer, err := s.store.GetOffer(ctx, offerID)
@@ -2108,30 +2129,19 @@ func (s *Service) AcceptOffer(ctx context.Context, offerID string, req AcceptOff
 		return nil, err
 	}
 	if offer.OrderID != req.OrderID {
-		return nil, errors.New("offer does not belong to specified order")
+		return nil, ErrOfferOrderMismatch
 	}
 
 	// Idempotency: if loan already exists for this order
 	existingLoan, err := s.store.GetLoanByOrderID(ctx, req.OrderID)
 	if err == nil && existingLoan != nil {
-		if existingLoan.State == StateActiveInterestFree {
-			return &AcceptOfferResponse{
-				LoanID:           existingLoan.ID,
-				OrderID:          existingLoan.OrderID,
-				CustomerID:       existingLoan.CustomerID,
-				Principal:        existingLoan.Principal,
-				DownPayment:      existingLoan.DownPayment,
-				State:            existingLoan.State,
-				InterestFreeDays: existingLoan.FreeDays,
-				FreeEndDate:      existingLoan.FreeEndDate.Format("2006-01-02"),
-				TenorMonths:      existingLoan.TenorMonths,
-				AnnualRateBps:    existingLoan.AnnualRateBps,
-			}, nil
+		if existingLoan.TenorMonths != req.TenorMonths {
+			return nil, ErrInvalidTenor
 		}
-		// If loan is in PENDING_FUNDING, proceed to finish funding steps (recovery)
 		if existingLoan.State == StatePendingFunding {
 			return s.completeFunding(ctx, existingLoan)
 		}
+		return acceptOfferResponseFromLoan(existingLoan), nil
 	}
 
 	// Check offer status
@@ -2141,8 +2151,7 @@ func (s *Service) AcceptOffer(ctx context.Context, offerID string, req AcceptOff
 
 	// Check offer expiration against current time
 	now := s.clock.Now(ctx)
-	realAge := time.Since(offer.CreatedAt)
-	if !offer.ExpiresAt.IsZero() && now.After(offer.ExpiresAt) && realAge > 5*time.Minute {
+	if !offer.ExpiresAt.IsZero() && now.After(offer.ExpiresAt) {
 		_ = s.store.UpdateOfferStatus(ctx, offerID, OfferStatusExpired)
 		return nil, ErrOfferExpired
 	}
@@ -2198,12 +2207,22 @@ func (s *Service) AcceptOffer(ctx context.Context, offerID string, req AcceptOff
 		return nil, fmt.Errorf("reserve funding: %w", err)
 	}
 
+	if loan.TenorMonths != req.TenorMonths {
+		return nil, ErrInvalidTenor
+	}
+	if loan.State != StatePendingFunding {
+		return acceptOfferResponseFromLoan(loan), nil
+	}
+
 	return s.completeFunding(ctx, loan)
 }
 
 // completeFunding executes steps 2 and 3 of the funding saga.
 // Can be called immediately or by the recovery worker after a crash.
 func (s *Service) completeFunding(ctx context.Context, loan *Loan) (*AcceptOfferResponse, error) {
+	if loan.State != StatePendingFunding {
+		return acceptOfferResponseFromLoan(loan), nil
+	}
 	payout := loan.Principal - loan.MDR
 	idempotencyKey := fmt.Sprintf("loan_%d:disburse", loan.ID)
 
@@ -2266,13 +2285,15 @@ func (s *Service) RecoverPendingLoans(ctx context.Context) (int, error) {
 	}
 
 	recovered := 0
+	var errs []error
 	for _, l := range pending {
 		if _, err := s.completeFunding(ctx, l); err != nil {
-			return recovered, fmt.Errorf("failed to recover loan %d: %w", l.ID, err)
+			errs = append(errs, fmt.Errorf("failed to recover loan %d: %w", l.ID, err))
+			continue
 		}
 		recovered++
 	}
-	return recovered, nil
+	return recovered, errors.Join(errs...)
 }
 
 // Routes builds HTTP router for loan-service endpoints
@@ -2406,7 +2427,9 @@ func (s *Service) handleAcceptOffer(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
 		case errors.Is(err, ErrExposureCapExceeded):
 			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
-		case errors.Is(err, ErrInvalidTenor):
+		case errors.Is(err, ErrOfferNotPending):
+			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		case errors.Is(err, ErrInvalidTenor), errors.Is(err, ErrOfferOrderMismatch), errors.Is(err, ErrOrderIDRequired):
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		default:
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -2502,6 +2525,17 @@ func computeReturnStateAndEvent(
 		return newPrincipal, newState, outboxPayload, nil
 	}
 
+	if loan.State == StateClosed {
+		outboxPayload, _ = json.Marshal(map[string]any{
+			"event":     "loan.returned",
+			"loan_id":   loan.ID,
+			"return_id": returnID,
+			"amount":    R,
+			"as_of":     now,
+		})
+		return 0, StateClosed, outboxPayload, nil
+	}
+
 	// Converted loan with installments
 	newPrincipal = pCurr - P
 	if newPrincipal == 0 {
@@ -2556,9 +2590,25 @@ func (s *Service) ProcessReturn(ctx context.Context, loanID int64, req ProcessRe
 	now := s.clock.Now(ctx)
 	ledgerKey := fmt.Sprintf("loan_%d:return_%s", loanID, req.ReturnID)
 
-	return s.store.ProcessReturnTx(ctx, loanID, req, now, func(customerID, merchantID string, P, E, clawback, mdrReversal money.Money) error {
-		return s.ledgerClient.PostReturn(ctx, ledgerKey, customerID, merchantID, P, E, clawback, mdrReversal)
-	})
+	resp, ledgerInfo, err := s.store.ProcessReturnTx(ctx, loanID, req, now)
+	if err != nil {
+		return nil, err
+	}
+	if ledgerInfo != nil && !ledgerInfo.AlreadyProcessed {
+		if err := s.ledgerClient.PostReturn(
+			ctx,
+			ledgerKey,
+			ledgerInfo.CustomerID,
+			ledgerInfo.MerchantID,
+			ledgerInfo.PrincipalReduced,
+			ledgerInfo.ExcessRefund,
+			ledgerInfo.Clawback,
+			ledgerInfo.MDRReversal,
+		); err != nil {
+			return nil, fmt.Errorf("ledger return posting failed: %w", err)
+		}
+	}
+	return resp, nil
 }
 
 func (s *Service) handleProcessReturn(w http.ResponseWriter, r *http.Request) {

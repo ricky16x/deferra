@@ -298,9 +298,24 @@ func TestAdminIntakeMaintenanceMode(t *testing.T) {
 		Income:  &scorecard.IncomeBlock{MonthlyIncome: money.FromPaise(6000000), EmploymentType: "salaried"},
 	})
 
-	// 1. Turn intake off
+	// 0. Without ADMIN_TOKEN set, /admin/intake fails closed (401)
 	intakeOffBody := []byte(`{"enabled": false}`)
-	respOff, err := http.Post(handlerSvr.URL+"/admin/intake", "application/json", bytes.NewReader(intakeOffBody))
+	respNoCfg, err := http.Post(handlerSvr.URL+"/admin/intake", "application/json", bytes.NewReader(intakeOffBody))
+	if err != nil {
+		t.Fatalf("unconfigured intake request failed: %v", err)
+	}
+	respNoCfg.Body.Close()
+	if respNoCfg.StatusCode != http.StatusUnauthorized {
+		t.Errorf("expected 401 when ADMIN_TOKEN is unset, got %d", respNoCfg.StatusCode)
+	}
+
+	t.Setenv("ADMIN_TOKEN", "test_admin_token")
+
+	// 1. Turn intake off with valid admin token
+	reqOff, _ := http.NewRequest(http.MethodPost, handlerSvr.URL+"/admin/intake", bytes.NewReader(intakeOffBody))
+	reqOff.Header.Set("Content-Type", "application/json")
+	reqOff.Header.Set("X-Admin-Token", "test_admin_token")
+	respOff, err := http.DefaultClient.Do(reqOff)
 	if err != nil {
 		t.Fatalf("intake off failed: %v", err)
 	}

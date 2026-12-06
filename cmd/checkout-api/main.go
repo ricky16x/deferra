@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -255,18 +256,21 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAdminIntake(w http.ResponseWriter, r *http.Request) {
-	if adminToken := os.Getenv("ADMIN_TOKEN"); adminToken != "" {
-		token := r.Header.Get("X-Admin-Token")
-		if token == "" {
-			auth := r.Header.Get("Authorization")
-			if strings.HasPrefix(auth, "Bearer ") {
-				token = strings.TrimPrefix(auth, "Bearer ")
-			}
+	adminToken := os.Getenv("ADMIN_TOKEN")
+	if adminToken == "" {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized: admin token not configured"})
+		return
+	}
+	token := r.Header.Get("X-Admin-Token")
+	if token == "" {
+		auth := r.Header.Get("Authorization")
+		if strings.HasPrefix(auth, "Bearer ") {
+			token = strings.TrimPrefix(auth, "Bearer ")
 		}
-		if token != adminToken {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized: valid admin token required"})
-			return
-		}
+	}
+	if subtle.ConstantTimeCompare([]byte(token), []byte(adminToken)) != 1 {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized: valid admin token required"})
+		return
 	}
 
 	var body struct {
@@ -355,20 +359,20 @@ func (s *Server) authenticateMerchant(w http.ResponseWriter, r *http.Request) (s
 }
 
 func (s *Server) handleApplication(w http.ResponseWriter, r *http.Request) {
-	// 1. Check maintenance mode
+	// 1. Authenticate merchant and verify HMAC signature
+	merchantID, bodyBytes, ok := s.authenticateMerchant(w, r)
+	if !ok {
+		return
+	}
+	now := time.Now().UTC()
+
+	// 2. Check maintenance mode
 	if !s.intakeEnabled.Load() {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
 			"error": "maintenance mode: application intake is currently paused",
 		})
 		return
 	}
-
-	// 2. Authenticate merchant and verify HMAC signature
-	merchantID, bodyBytes, ok := s.authenticateMerchant(w, r)
-	if !ok {
-		return
-	}
-	now := time.Now().UTC()
 
 	// 3. Decode JSON request
 	var appReq ApplicationRequest

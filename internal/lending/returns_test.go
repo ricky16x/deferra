@@ -485,17 +485,63 @@ func TestReturnValidationAndCap(t *testing.T) {
 		t.Errorf("expected ErrReturnConflict for return_id reused with different amount, got %v", err)
 	}
 
-	// 4. CLOSED and PENDING_FUNDING loans cannot accept returns
-	closedLoan := createTestLoan(t, store, lending.StateClosed, money.FromPaise(100000))
-	_, err = svc.ProcessReturn(ctx, closedLoan.ID, lending.ProcessReturnRequest{
-		ReturnID: "ret_closed_1",
-		Amount:   money.FromPaise(10000),
+	// 4. CLOSED loans CAN accept returns up to order amount (full excess refund), while PENDING_FUNDING cannot
+	_ = store.CreateOrder(ctx, lending.Order{
+		OrderID:    "ord_closed_ret",
+		MerchantID: "merch_test_1",
+		CustomerID: "cust_return_1",
+		Amount:     money.FromPaise(100000),
+		Status:     lending.OrderStatusFunded,
 	})
-	if !errors.Is(err, lending.ErrInvalidReturn) {
-		t.Errorf("expected ErrInvalidReturn for CLOSED loan, got %v", err)
+	closedLoan, err := store.CreatePendingLoan(ctx, lending.Loan{
+		OrderID:       "ord_closed_ret",
+		CustomerID:    "cust_return_1",
+		MerchantID:    "merch_test_1",
+		Principal:     money.FromPaise(80000),
+		DownPayment:   money.FromPaise(20000),
+		Tier:          2,
+		FreeDays:      45,
+		AnnualRateBps: 3600,
+		TenorMonths:   3,
+		State:         lending.StatePendingFunding,
+	})
+	if err != nil {
+		t.Fatalf("failed to create closedLoan: %v", err)
+	}
+	_ = store.UpdateLoanPrincipalAndState(ctx, closedLoan.ID, 0, lending.StateClosed)
+
+	closedResp, err := svc.ProcessReturn(ctx, closedLoan.ID, lending.ProcessReturnRequest{
+		ReturnID: "ret_closed_1",
+		Amount:   money.FromPaise(100000), // full order amount including down payment
+	})
+	if err != nil {
+		t.Fatalf("expected CLOSED loan return to succeed, got %v", err)
+	}
+	if closedResp.PrincipalReduced != 0 || closedResp.ExcessRefund != money.FromPaise(100000) || closedResp.LoanState != lending.StateClosed {
+		t.Errorf("unexpected CLOSED loan return response: %+v", closedResp)
 	}
 
-	pendingLoan := createTestLoan(t, store, lending.StatePendingFunding, money.FromPaise(100000))
+	_ = store.CreateOrder(ctx, lending.Order{
+		OrderID:    "ord_pending_ret",
+		MerchantID: "merch_test_1",
+		CustomerID: "cust_return_1",
+		Amount:     money.FromPaise(100000),
+		Status:     lending.OrderStatusFunding,
+	})
+	pendingLoan, err := store.CreatePendingLoan(ctx, lending.Loan{
+		OrderID:       "ord_pending_ret",
+		CustomerID:    "cust_return_1",
+		MerchantID:    "merch_test_1",
+		Principal:     money.FromPaise(100000),
+		Tier:          2,
+		FreeDays:      45,
+		AnnualRateBps: 3600,
+		TenorMonths:   3,
+		State:         lending.StatePendingFunding,
+	})
+	if err != nil {
+		t.Fatalf("failed to create pendingLoan: %v", err)
+	}
 	_, err = svc.ProcessReturn(ctx, pendingLoan.ID, lending.ProcessReturnRequest{
 		ReturnID: "ret_pending_1",
 		Amount:   money.FromPaise(10000),
