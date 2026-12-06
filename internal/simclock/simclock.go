@@ -89,6 +89,7 @@ func (f *FixedClock) GetInfo(_ context.Context) (ClockInfo, error) {
 
 // DBClock reads and controls simulated clock configuration in the sim_clock table in lending_db.
 type DBClock struct {
+	mu   sync.Mutex
 	pool *pgxpool.Pool
 }
 
@@ -151,6 +152,8 @@ func (c *DBClock) SetSpeed(ctx context.Context, speed int) error {
 	if speed < 0 {
 		return fmt.Errorf("simclock: speed must be non-negative, got %d", speed)
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 
 	info, err := c.GetInfo(ctx)
 	if err != nil {
@@ -170,6 +173,9 @@ func (c *DBClock) SetSpeed(ctx context.Context, speed int) error {
 
 // SetPaused freezes or resumes the clock by re-basing to nowSim.
 func (c *DBClock) SetPaused(ctx context.Context, paused bool) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
 	info, err := c.GetInfo(ctx)
 	if err != nil {
 		return err
@@ -188,6 +194,9 @@ func (c *DBClock) SetPaused(ctx context.Context, paused bool) error {
 
 // Advance shifts simulated time by duration d (e.g. 7d, 30d).
 func (c *DBClock) Advance(ctx context.Context, d time.Duration) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
 	info, err := c.GetInfo(ctx)
 	if err != nil {
 		return err

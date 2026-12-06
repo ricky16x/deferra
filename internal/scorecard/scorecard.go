@@ -175,7 +175,8 @@ func EvaluateScorecard(input EvaluationInput, cfg ScorecardConfig) EvaluationRes
 	// 1c. Under 18
 	if !input.DateOfBirth.IsZero() {
 		ageYears := input.AsOf.Year() - input.DateOfBirth.Year()
-		if input.AsOf.YearDay() < input.DateOfBirth.YearDay() {
+		if input.AsOf.Month() < input.DateOfBirth.Month() ||
+			(input.AsOf.Month() == input.DateOfBirth.Month() && input.AsOf.Day() < input.DateOfBirth.Day()) {
 			ageYears--
 		}
 		if ageYears < 18 {

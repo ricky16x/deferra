@@ -3,7 +3,9 @@ package lending
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/ricky16x/deferra/internal/money"
@@ -79,16 +81,23 @@ func (c *Collector) ProcessFreePeriodEnd(ctx context.Context, asOf time.Time) (i
 	}
 
 	processed := 0
+	var errs []error
 	for _, l := range loans {
 		if !c.shouldDebitFail(l.ID, 0) {
 			// Full auto-debit succeeds!
 			disburseKey := fmt.Sprintf("loan_%d:full_pay", l.ID)
 			err := c.ledgerClient.PostPrincipalRepayment(ctx, disburseKey, l.CustomerID, l.Principal)
 			if err != nil {
-				return processed, fmt.Errorf("ledger principal repayment: %w", err)
+				slog.Error("ledger principal repayment failed", "loan_id", l.ID, "error", err)
+				errs = append(errs, fmt.Errorf("loan %d ledger principal repayment: %w", l.ID, err))
+				continue
 			}
 
-			_ = c.store.UpdateLoanState(ctx, l.ID, StateClosed)
+			if err := c.store.UpdateLoanState(ctx, l.ID, StateClosed); err != nil {
+				slog.Error("update loan state failed", "loan_id", l.ID, "error", err)
+				errs = append(errs, fmt.Errorf("loan %d update state: %w", l.ID, err))
+				continue
+			}
 			_ = c.store.ReduceExposure(ctx, l.CustomerID, l.Principal)
 
 			payload, _ := json.Marshal(map[string]any{
@@ -105,7 +114,9 @@ func (c *Collector) ProcessFreePeriodEnd(ctx context.Context, asOf time.Time) (i
 			// Generate reducing-balance schedule with catch-up interest on 1st EMI
 			schedule, err := money.GenerateSchedule(l.Principal, l.AnnualRateBps, l.TenorMonths, l.FreeEndDate, catchUp)
 			if err != nil {
-				return processed, fmt.Errorf("generate schedule: %w", err)
+				slog.Error("generate schedule failed", "loan_id", l.ID, "error", err)
+				errs = append(errs, fmt.Errorf("loan %d generate schedule: %w", l.ID, err))
+				continue
 			}
 
 			installments := make([]Installment, len(schedule.Installments))
@@ -123,10 +134,16 @@ func (c *Collector) ProcessFreePeriodEnd(ctx context.Context, asOf time.Time) (i
 			}
 
 			if err := c.store.CreateInstallments(ctx, installments); err != nil {
-				return processed, fmt.Errorf("create installments: %w", err)
+				slog.Error("create installments failed", "loan_id", l.ID, "error", err)
+				errs = append(errs, fmt.Errorf("loan %d create installments: %w", l.ID, err))
+				continue
 			}
 
-			_ = c.store.UpdateLoanState(ctx, l.ID, StateActiveEMI)
+			if err := c.store.UpdateLoanState(ctx, l.ID, StateActiveEMI); err != nil {
+				slog.Error("update loan state failed", "loan_id", l.ID, "error", err)
+				errs = append(errs, fmt.Errorf("loan %d update state: %w", l.ID, err))
+				continue
+			}
 
 			payload, _ := json.Marshal(map[string]any{
 				"event":             "loan.converted_to_emi",
@@ -139,7 +156,7 @@ func (c *Collector) ProcessFreePeriodEnd(ctx context.Context, asOf time.Time) (i
 		}
 		processed++
 	}
-	return processed, nil
+	return processed, errors.Join(errs...)
 }
 
 // ProcessDueInstallments sweeps installments due up to asOf:
@@ -154,9 +171,13 @@ func (c *Collector) ProcessDueInstallments(ctx context.Context, asOf time.Time) 
 	}
 
 	processed := 0
+	var errs []error
 	for _, inst := range dueList {
 		loan, err := c.store.GetLoan(ctx, inst.LoanID)
 		if err != nil {
+			continue
+		}
+		if loan.State == StateDefaulted || loan.State == StateClosed || loan.State == StateCancelled {
 			continue
 		}
 
@@ -165,14 +186,30 @@ func (c *Collector) ProcessDueInstallments(ctx context.Context, asOf time.Time) 
 			dpd = 0
 		}
 
-		// 1. Default at 90 DPD
+		// 1. Default at 90 DPD: write off all remaining unpaid principal on the loan
 		if dpd >= 90 && inst.Status != InstallmentDefaulted {
-			_ = c.store.UpdateInstallmentStatus(ctx, inst.ID, InstallmentDefaulted, inst.LateFeeCharged)
+			allInst, err := c.store.GetInstallmentsByLoan(ctx, loan.ID)
+			var totalWriteOff money.Money
+			if err == nil && len(allInst) > 0 {
+				for _, in := range allInst {
+					if in.Status != InstallmentPaid && in.Status != InstallmentDefaulted {
+						totalWriteOff += in.PrincipalDue
+						_ = c.store.UpdateInstallmentStatus(ctx, in.ID, InstallmentDefaulted, in.LateFeeCharged)
+					}
+				}
+			} else {
+				totalWriteOff = inst.PrincipalDue
+				_ = c.store.UpdateInstallmentStatus(ctx, inst.ID, InstallmentDefaulted, inst.LateFeeCharged)
+			}
 			_ = c.store.UpdateLoanState(ctx, loan.ID, StateDefaulted)
 
-			writeOffKey := fmt.Sprintf("loan_%d:write_off", loan.ID)
-			_ = c.ledgerClient.PostWriteOff(ctx, writeOffKey, loan.CustomerID, inst.PrincipalDue)
-			_ = c.store.ReduceExposure(ctx, loan.CustomerID, inst.PrincipalDue)
+			if totalWriteOff > 0 {
+				writeOffKey := fmt.Sprintf("loan_%d:write_off", loan.ID)
+				if err := c.ledgerClient.PostWriteOff(ctx, writeOffKey, loan.CustomerID, totalWriteOff); err != nil {
+					errs = append(errs, fmt.Errorf("loan %d write off: %w", loan.ID, err))
+				}
+				_ = c.store.ReduceExposure(ctx, loan.CustomerID, totalWriteOff)
+			}
 
 			payload, _ := json.Marshal(map[string]any{
 				"event":       "customer.defaulted",
@@ -219,8 +256,11 @@ func (c *Collector) ProcessDueInstallments(ctx context.Context, asOf time.Time) 
 
 		// 4. Collection Attempts: Day 0, +1, +3, +5
 		isAttemptDay := (dpd == 0 || dpd == 1 || dpd == 3 || dpd == 5)
-		if !isAttemptDay && inst.Status == InstallmentRetrying {
-			// On intermediate days while retrying, maintain status
+		if !isAttemptDay && (inst.Status == InstallmentRetrying || inst.Status == InstallmentLate) {
+			// On intermediate days (or after day +5), maintain status without spamming retries
+			continue
+		}
+		if dpd == 0 && inst.Status == InstallmentRetrying {
 			continue
 		}
 
@@ -241,7 +281,9 @@ func (c *Collector) ProcessDueInstallments(ctx context.Context, asOf time.Time) 
 			collectionKey := fmt.Sprintf("inst_%d:attempt_%d", inst.ID, attempt)
 			err := c.ledgerClient.PostCollection(ctx, collectionKey, loan.CustomerID, inst.PrincipalDue, inst.InterestDue)
 			if err != nil {
-				return processed, fmt.Errorf("ledger collection posting: %w", err)
+				slog.Error("ledger collection posting failed", "installment_id", inst.ID, "error", err)
+				errs = append(errs, fmt.Errorf("inst %d ledger collection: %w", inst.ID, err))
+				continue
 			}
 
 			_ = c.store.RecordPayment(ctx, Payment{
@@ -309,7 +351,7 @@ func (c *Collector) ProcessDueInstallments(ctx context.Context, asOf time.Time) 
 		}
 		processed++
 	}
-	return processed, nil
+	return processed, errors.Join(errs...)
 }
 
 // Step performs a single collection and conversion sweep as of timestamp asOf.
@@ -346,8 +388,12 @@ func (c *Collector) FastForward(ctx context.Context, targetTime time.Time) error
 		}
 	}
 
-	// Finally update clock to targetTime
-	return c.clock.Advance(ctx, targetTime.Sub(currentSim))
+	// Advance clock by remaining delta to targetTime so running clocks don't overshoot
+	nowSim := c.clock.Now(ctx)
+	if targetTime.After(nowSim) {
+		return c.clock.Advance(ctx, targetTime.Sub(nowSim))
+	}
+	return nil
 }
 
 // CalculateLag returns simulated time between oldest unprocessed due item and now per Spec Section 9.1.

@@ -86,6 +86,7 @@ func NewFranzConsumer(brokers []string, groupID string, topics []string) (*Franz
 		kgo.ConsumerGroup(groupID),
 		kgo.ConsumeTopics(topics...),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
+		kgo.DisableAutoCommit(),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("kafkax: failed to create franz consumer: %w", err)
@@ -109,6 +110,11 @@ func (c *FranzConsumer) Consume(ctx context.Context, handler HandlerFunc) error 
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return err
 			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(500 * time.Millisecond):
+			}
 			continue
 		}
 
@@ -125,6 +131,7 @@ func (c *FranzConsumer) Consume(ctx context.Context, handler HandlerFunc) error 
 			if err := handler(ctx, msg); err != nil {
 				return err
 			}
+			_ = c.client.CommitRecords(ctx, record)
 		}
 	}
 }

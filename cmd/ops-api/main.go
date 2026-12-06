@@ -1184,6 +1184,12 @@ func (s *Server) RefreshFromDB(ctx context.Context) error {
 
 // RFC 6455 minimal WebSocket upgrade without third-party dependencies
 func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
+	if origin := r.Header.Get("Origin"); origin != "" {
+		if u, err := url.Parse(origin); err != nil || !strings.EqualFold(u.Host, r.Host) {
+			http.Error(w, "Forbidden origin", http.StatusForbidden)
+			return
+		}
+	}
 	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
 		http.Error(w, "Expected websocket upgrade", http.StatusBadRequest)
 		return
@@ -1246,6 +1252,7 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 
 // Write WebSocket text frame (opcode 1)
 func writeWSFrame(conn net.Conn, payload []byte) error {
+	_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 	length := len(payload)
 	header := make([]byte, 10)
 	header[0] = 0x81 // fin + text opcode
@@ -1323,15 +1330,28 @@ func (s *Server) BroadcastLoop(ctx context.Context) {
 				continue
 			}
 
-			// Broadcast to WebSockets
+			// Broadcast to WebSockets without holding wsMu across network writes
 			s.wsMu.Lock()
+			conns := make([]net.Conn, 0, len(s.wsClients))
 			for conn := range s.wsClients {
+				conns = append(conns, conn)
+			}
+			s.wsMu.Unlock()
+
+			var failedConns []net.Conn
+			for _, conn := range conns {
 				if err := writeWSFrame(conn, payload); err != nil {
+					failedConns = append(failedConns, conn)
+				}
+			}
+			if len(failedConns) > 0 {
+				s.wsMu.Lock()
+				for _, conn := range failedConns {
 					conn.Close()
 					delete(s.wsClients, conn)
 				}
+				s.wsMu.Unlock()
 			}
-			s.wsMu.Unlock()
 
 			// Broadcast to SSE
 			s.sseMu.Lock()
@@ -1630,7 +1650,7 @@ func (s *Server) handleControlShops(w http.ResponseWriter, r *http.Request) {
 		logMsg = "All shops gracefully stopped"
 	case "kill_all":
 		for _, m := range s.state.Shops {
-			m.State = "STOPPED"
+			m.State = "KILLED"
 		}
 		logMsg = "Hard kill issued to all shops"
 	case "pause":
@@ -1668,9 +1688,7 @@ func (s *Server) handleControlShops(w http.ResponseWriter, r *http.Request) {
 	}
 	s.state.mu.Unlock()
 
-	s.state.AddControlLog(req.Action, "shops", "SUCCESS", logMsg, "")
-
-	// Forward to loadgen if reachable
+	// Forward to loadgen if reachable before recording SUCCESS
 	if s.loadgenURL != "" {
 		loadgenReqBody, _ := json.Marshal(map[string]any{
 			"all":   (req.Action == "pause_all" || req.Action == "resume_all" || req.Action == "stop_all" || req.Action == "kill_all"),
@@ -1692,11 +1710,24 @@ func (s *Server) handleControlShops(w http.ResponseWriter, r *http.Request) {
 		}
 		if endpoint != "" {
 			reqURL := s.loadgenURL + endpoint
-			fReq, _ := http.NewRequest(http.MethodPost, reqURL, bytes.NewReader(loadgenReqBody))
+			fReq, _ := http.NewRequestWithContext(r.Context(), http.MethodPost, reqURL, bytes.NewReader(loadgenReqBody))
 			fReq.Header.Set("Content-Type", "application/json")
-			_, _ = s.httpClient.Do(fReq)
+			fResp, fErr := s.httpClient.Do(fReq)
+			if fErr != nil {
+				s.state.AddControlLog(req.Action, "shops", "ERROR", logMsg+" (loadgen unreachable)", fErr.Error())
+				http.Error(w, "failed to reach loadgen: "+fErr.Error(), http.StatusBadGateway)
+				return
+			}
+			fResp.Body.Close()
+			if fResp.StatusCode >= 400 {
+				s.state.AddControlLog(req.Action, "shops", "ERROR", logMsg, fmt.Sprintf("loadgen returned HTTP %d", fResp.StatusCode))
+				http.Error(w, fmt.Sprintf("loadgen returned HTTP %d", fResp.StatusCode), http.StatusBadGateway)
+				return
+			}
 		}
 	}
+
+	s.state.AddControlLog(req.Action, "shops", "SUCCESS", logMsg, "")
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{

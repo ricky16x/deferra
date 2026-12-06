@@ -106,12 +106,12 @@ func NewPGIdentityStore(pool *pgxpool.Pool) *PGIdentityStore {
 
 func (s *PGIdentityStore) GetCustomerByPANHash(ctx context.Context, panHash string) (*Customer, error) {
 	row := s.pool.QueryRow(ctx, `
-		SELECT id, mobile, pan_hash, monthly_income, employment_type, created_at
+		SELECT id, mobile, pan_hash, monthly_income, employment_type, date_of_birth, created_at
 		FROM customers
 		WHERE pan_hash = $1
 	`, panHash)
 	var c Customer
-	if err := row.Scan(&c.ID, &c.Mobile, &c.PANHash, &c.MonthlyIncome, &c.EmploymentType, &c.CreatedAt); err != nil {
+	if err := row.Scan(&c.ID, &c.Mobile, &c.PANHash, &c.MonthlyIncome, &c.EmploymentType, &c.DateOfBirth, &c.CreatedAt); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, nil
 		}
@@ -122,10 +122,10 @@ func (s *PGIdentityStore) GetCustomerByPANHash(ctx context.Context, panHash stri
 
 func (s *PGIdentityStore) CreateCustomer(ctx context.Context, c Customer) error {
 	_, err := s.pool.Exec(ctx, `
-		INSERT INTO customers (id, mobile, pan_hash, monthly_income, employment_type, source)
-		VALUES ($1, $2, $3, $4, $5, 'run')
+		INSERT INTO customers (id, mobile, pan_hash, monthly_income, employment_type, date_of_birth, source)
+		VALUES ($1, $2, $3, $4, $5, $6, 'run')
 		ON CONFLICT (pan_hash) DO NOTHING
-	`, c.ID, c.Mobile, c.PANHash, c.MonthlyIncome, c.EmploymentType)
+	`, c.ID, c.Mobile, c.PANHash, c.MonthlyIncome, c.EmploymentType, c.DateOfBirth)
 	return err
 }
 
@@ -250,8 +250,10 @@ func (s *Server) Routes() http.Handler {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	// Ping Redis if available
-	_ = s.redisClient.Ping(r.Context())
+	if err := s.redisClient.Ping(r.Context()); err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "degraded", "redis": "unavailable"})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
@@ -385,13 +387,32 @@ func (s *Server) handleApplication(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "order_id is required"})
 		return
 	}
-	if appReq.Amount <= 0 {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "amount must be greater than zero"})
+	const maxOrderAmount = money.Money(100_000_000) // ₹10,00,000 max
+	if appReq.Amount <= 0 || appReq.Amount > maxOrderAmount {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "amount must be between 1 paise and 100000000 paise"})
 		return
 	}
 
-	// Idempotency fast path check via Redis
-	if cached, _ := s.redisClient.GetIdempotency(r.Context(), "app", appReq.OrderID); len(cached) > 0 {
+	// Idempotency fast path check via Redis (scoped by merchantID + body hash)
+	idemScope := "app:" + merchantID
+	bodyHashSum := sha256.Sum256(bodyBytes)
+	bodyHash := hex.EncodeToString(bodyHashSum[:])
+	type cachedIdemEntry struct {
+		BodyHash string          `json:"body_hash"`
+		Payload  json.RawMessage `json:"payload"`
+	}
+	if cached, _ := s.redisClient.GetIdempotency(r.Context(), idemScope, appReq.OrderID); len(cached) > 0 {
+		var entry cachedIdemEntry
+		if err := json.Unmarshal(cached, &entry); err == nil && entry.BodyHash != "" && len(entry.Payload) > 0 {
+			if entry.BodyHash != bodyHash {
+				writeJSON(w, http.StatusConflict, map[string]string{"error": "order_id already used with a different request payload"})
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(entry.Payload)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(cached)
@@ -525,22 +546,31 @@ func (s *Server) handleApplication(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 6. Pull customer exposure from loan-service
+	// 6. Pull customer exposure from loan-service (fail-closed)
 	currentExposure := money.Money(0)
 	if s.loanURL != "" {
-		expURL := fmt.Sprintf("%s/v1/exposure/%s", s.loanURL, customer.ID)
+		expURL := fmt.Sprintf("%s/v1/exposure/%s", s.loanURL, url.PathEscape(customer.ID))
 		eResp, err := s.httpClient.Get(expURL)
-		if err == nil {
-			defer eResp.Body.Close()
-			if eResp.StatusCode == http.StatusOK {
-				var expData struct {
-					Exposure money.Money `json:"exposure"`
-				}
-				if err := json.NewDecoder(eResp.Body).Decode(&expData); err == nil {
-					currentExposure = expData.Exposure
-				}
-			}
+		if err != nil {
+			slog.Error("exposure lookup failed", "error", err, "customer_id", customer.ID)
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "exposure service unavailable"})
+			return
 		}
+		defer eResp.Body.Close()
+		if eResp.StatusCode != http.StatusOK {
+			slog.Error("exposure lookup returned non-200", "status", eResp.StatusCode, "customer_id", customer.ID)
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "exposure service error"})
+			return
+		}
+		var expData struct {
+			Exposure money.Money `json:"exposure"`
+		}
+		if err := json.NewDecoder(eResp.Body).Decode(&expData); err != nil {
+			slog.Error("exposure decode failed", "error", err, "customer_id", customer.ID)
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "invalid exposure response"})
+			return
+		}
+		currentExposure = expData.Exposure
 	}
 
 	// 7. Track velocity counters via Redis
@@ -550,11 +580,24 @@ func (s *Server) handleApplication(w http.ResponseWriter, r *http.Request) {
 	mobCount, _ := s.redisClient.IncrVelocity(r.Context(), mobVelKey, 1*time.Hour)
 
 	// 8. Assemble EvaluationInput and call decision-engine
-	incomeBlock := appReq.Income
-	if incomeBlock == nil {
+	var incomeBlock *scorecard.IncomeBlock
+	if isNewCustomer && appReq.Income != nil {
+		incomeBlock = appReq.Income
+	} else {
 		incomeBlock = &scorecard.IncomeBlock{
 			MonthlyIncome:  money.Money(customer.MonthlyIncome),
 			EmploymentType: customer.EmploymentType,
+		}
+	}
+
+	dob := now.AddDate(-28, 0, 0)
+	if customer.DateOfBirth != nil && *customer.DateOfBirth != "" {
+		if parsedDOB, err := time.Parse("2006-01-02", *customer.DateOfBirth); err == nil {
+			dob = parsedDOB
+		}
+	} else if appReq.Income != nil && appReq.Income.DateOfBirth != "" {
+		if parsedDOB, err := time.Parse("2006-01-02", appReq.Income.DateOfBirth); err == nil {
+			dob = parsedDOB
 		}
 	}
 
@@ -573,7 +616,7 @@ func (s *Server) handleApplication(w http.ResponseWriter, r *http.Request) {
 		OrderAmount:       appReq.Amount,
 		Mobile:            appReq.Mobile,
 		PAN:               appReq.PAN,
-		DateOfBirth:       now.AddDate(-28, 0, 0), // Default 28yo if unspecified
+		DateOfBirth:       dob,
 		Consent:           appReq.Consent,
 		Income:            incomeBlock,
 		BureauReport:      bureauReport,
@@ -605,7 +648,14 @@ func (s *Server) handleApplication(w http.ResponseWriter, r *http.Request) {
 	}
 	defer decResp.Body.Close()
 
+	if decResp.StatusCode != http.StatusOK {
+		slog.Error("decision-engine returned non-200", "status", decResp.StatusCode)
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "decision engine error"})
+		return
+	}
+
 	var decResult struct {
+		DecisionID     int64                `json:"decision_id"`
 		Outcome        string               `json:"outcome"`
 		KnockoutReason string               `json:"knockout_reason"`
 		FinalScore     float64              `json:"final_score"`
@@ -640,13 +690,28 @@ func (s *Server) handleApplication(w http.ResponseWriter, r *http.Request) {
 				Amount:     appReq.Amount,
 				Status:     lending.OrderStatusCreated,
 			})
-			_, _ = s.httpClient.Post(s.loanURL+"/v1/orders", "application/json", bytes.NewReader(orderBody))
+			ordResp, ordErr := s.httpClient.Post(s.loanURL+"/v1/orders", "application/json", bytes.NewReader(orderBody))
+			if ordErr != nil {
+				slog.Error("failed to create order in loan-service", "error", ordErr)
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "loan service unavailable"})
+				return
+			}
+			ordResp.Body.Close()
+			if ordResp.StatusCode >= 400 {
+				slog.Error("loan-service rejected order creation", "status", ordResp.StatusCode)
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "failed to persist order"})
+				return
+			}
 
+			decID := decResult.DecisionID
+			if decID == 0 {
+				decID = 1
+			}
 			// Create offer
 			offerBody, _ := json.Marshal(lending.Offer{
 				ID:         offerID,
 				OrderID:    appReq.OrderID,
-				DecisionID: 1,
+				DecisionID: decID,
 				Terms: lending.OfferTerms{
 					FinancedAmount:   decResult.FinancedAmount,
 					DownPayment:      decResult.DownPayment,
@@ -661,7 +726,18 @@ func (s *Server) handleApplication(w http.ResponseWriter, r *http.Request) {
 				ExpiresAt: expiresAt,
 				Status:    lending.OfferStatusPending,
 			})
-			_, _ = s.httpClient.Post(s.loanURL+"/v1/offers", "application/json", bytes.NewReader(offerBody))
+			offResp, offErr := s.httpClient.Post(s.loanURL+"/v1/offers", "application/json", bytes.NewReader(offerBody))
+			if offErr != nil {
+				slog.Error("failed to create offer in loan-service", "error", offErr)
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "loan service unavailable"})
+				return
+			}
+			offResp.Body.Close()
+			if offResp.StatusCode >= 400 {
+				slog.Error("loan-service rejected offer creation", "status", offResp.StatusCode)
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "failed to persist offer"})
+				return
+			}
 		}
 
 		resp := ApprovedOfferResponse{
@@ -680,7 +756,8 @@ func (s *Server) handleApplication(w http.ResponseWriter, r *http.Request) {
 		}
 
 		respBytes, _ := json.Marshal(resp)
-		_ = s.redisClient.SetIdempotency(r.Context(), "app", appReq.OrderID, respBytes, 1*time.Hour)
+		idemVal, _ := json.Marshal(cachedIdemEntry{BodyHash: bodyHash, Payload: respBytes})
+		_ = s.redisClient.SetIdempotency(r.Context(), idemScope, appReq.OrderID, idemVal, 1*time.Hour)
 		writeJSON(w, http.StatusOK, resp)
 
 	case scorecard.OutcomeNeedsMoreInfo:
@@ -714,7 +791,8 @@ func (s *Server) handleApplication(w http.ResponseWriter, r *http.Request) {
 			ReasonCodes: reasons,
 		}
 		respBytes, _ := json.Marshal(resp)
-		_ = s.redisClient.SetIdempotency(r.Context(), "app", appReq.OrderID, respBytes, 1*time.Hour)
+		idemVal, _ := json.Marshal(cachedIdemEntry{BodyHash: bodyHash, Payload: respBytes})
+		_ = s.redisClient.SetIdempotency(r.Context(), idemScope, appReq.OrderID, idemVal, 1*time.Hour)
 		writeJSON(w, http.StatusOK, resp)
 	}
 }
@@ -854,6 +932,19 @@ func writeJSON(w http.ResponseWriter, status int, data any) {
 	_ = json.NewEncoder(w).Encode(data)
 }
 
+func redactDBURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "<invalid>"
+	}
+	if u.User != nil {
+		if _, hasPass := u.User.Password(); hasPass {
+			u.User = url.UserPassword(u.User.Username(), "REDACTED")
+		}
+	}
+	return u.String()
+}
+
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
 		Level: slog.LevelInfo,
@@ -893,7 +984,7 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	slog.Info("starting checkout-api", "port", port, "db", dbURL, "redis", redisAddr)
+	slog.Info("starting checkout-api", "port", port, "db", redactDBURL(dbURL), "redis", redisAddr)
 
 	pgConfig := pgxx.Config{URL: dbURL}
 	pool, err := pgxx.NewPool(ctx, pgConfig)
@@ -915,7 +1006,7 @@ func main() {
 		Addr:         ":" + port,
 		Handler:      server.Routes(),
 		ReadTimeout:  10 * time.Second,
-		WriteTimeout: 10 * time.Second,
+		WriteTimeout: 30 * time.Second,
 		IdleTimeout:  60 * time.Second,
 	}
 

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -204,8 +205,12 @@ func (m *MemClient) SetIdempotency(_ context.Context, operation, key string, dat
 
 // RESPClient implements Client via direct standard library Redis RESP protocol (no external deps).
 type RESPClient struct {
-	addr    string
-	timeout time.Duration
+	addr     string
+	password string
+	timeout  time.Duration
+	mu       sync.Mutex
+	conn     net.Conn
+	reader   *bufio.Reader
 }
 
 func NewRESPClient(addr string) *RESPClient {
@@ -213,36 +218,73 @@ func NewRESPClient(addr string) *RESPClient {
 		addr = "localhost:6379"
 	}
 	return &RESPClient{
-		addr:    addr,
-		timeout: 2 * time.Second,
+		addr:     addr,
+		password: os.Getenv("REDIS_PASSWORD"),
+		timeout:  2 * time.Second,
 	}
 }
 
-func (c *RESPClient) dial() (net.Conn, error) {
-	return net.DialTimeout("tcp", c.addr, c.timeout)
-}
-
-func (c *RESPClient) execute(args ...string) (any, error) {
-	conn, err := c.dial()
+func (c *RESPClient) dialLocked() error {
+	conn, err := net.DialTimeout("tcp", c.addr, c.timeout)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrRedisDown, err)
+		return err
 	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(c.timeout))
+	c.conn = conn
+	c.reader = bufio.NewReader(conn)
+	if c.password != "" {
+		if _, err := c.sendLocked("AUTH", c.password); err != nil {
+			_ = conn.Close()
+			c.conn = nil
+			c.reader = nil
+			return err
+		}
+	}
+	return nil
+}
 
-	// Send RESP array of bulk strings: *<len>\r\n$<len>\r\n<arg>\r\n...
+func (c *RESPClient) sendLocked(args ...string) (any, error) {
+	if err := c.conn.SetDeadline(time.Now().Add(c.timeout)); err != nil {
+		return nil, err
+	}
 	var buf strings.Builder
 	buf.WriteString(fmt.Sprintf("*%d\r\n", len(args)))
 	for _, a := range args {
 		buf.WriteString(fmt.Sprintf("$%d\r\n%s\r\n", len(a), a))
 	}
+	if _, err := io.WriteString(c.conn, buf.String()); err != nil {
+		return nil, err
+	}
+	return parseRESP(c.reader)
+}
 
-	if _, err := io.WriteString(conn, buf.String()); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrRedisDown, err)
+func (c *RESPClient) execute(args ...string) (any, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.conn == nil {
+		if err := c.dialLocked(); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrRedisDown, err)
+		}
 	}
 
-	reader := bufio.NewReader(conn)
-	return parseRESP(reader)
+	res, err := c.sendLocked(args...)
+	if err != nil {
+		// Reconnect once on stale connection
+		_ = c.conn.Close()
+		c.conn = nil
+		c.reader = nil
+		if dialErr := c.dialLocked(); dialErr != nil {
+			return nil, fmt.Errorf("%w: %v", ErrRedisDown, dialErr)
+		}
+		res, err = c.sendLocked(args...)
+		if err != nil {
+			_ = c.conn.Close()
+			c.conn = nil
+			c.reader = nil
+			return nil, fmt.Errorf("%w: %v", ErrRedisDown, err)
+		}
+	}
+	return res, nil
 }
 
 func parseRESP(r *bufio.Reader) (any, error) {
@@ -292,6 +334,14 @@ func (c *RESPClient) Ping(_ context.Context) error {
 }
 
 func (c *RESPClient) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.conn != nil {
+		err := c.conn.Close()
+		c.conn = nil
+		c.reader = nil
+		return err
+	}
 	return nil
 }
 
@@ -316,36 +366,38 @@ func (c *RESPClient) CheckAndSetNonce(_ context.Context, merchant, nonce string,
 	return true, nil
 }
 
+const incrWithTTLScript = `
+local c = redis.call('INCR', KEYS[1])
+if c == 1 or redis.call('TTL', KEYS[1]) < 0 then
+  redis.call('EXPIRE', KEYS[1], ARGV[1])
+end
+return c
+`
+
 func (c *RESPClient) IncrRateLimit(_ context.Context, key string, ttl time.Duration) (int64, error) {
-	res, err := c.execute("INCR", key)
+	secs := int(ttl.Seconds())
+	if secs < 1 {
+		secs = 60
+	}
+	res, err := c.execute("EVAL", incrWithTTLScript, "1", key, strconv.Itoa(secs))
 	if err != nil {
 		return 0, err // Fail-closed per Spec Section 5.2
 	}
 	count, _ := res.(int64)
-	if count == 1 {
-		secs := int(ttl.Seconds())
-		if secs < 1 {
-			secs = 60
-		}
-		_, _ = c.execute("EXPIRE", key, strconv.Itoa(secs))
-	}
 	return count, nil
 }
 
 func (c *RESPClient) IncrVelocity(_ context.Context, key string, ttl time.Duration) (int64, error) {
-	res, err := c.execute("INCR", key)
+	secs := int(ttl.Seconds())
+	if secs < 1 {
+		secs = 3600
+	}
+	res, err := c.execute("EVAL", incrWithTTLScript, "1", key, strconv.Itoa(secs))
 	if err != nil {
-		// Fail conservative per Spec Section 5.2: treat as high velocity
-		return 999, nil
+		// Fail conservative per Spec Section 5.2: treat as high velocity and surface error
+		return 999, err
 	}
 	count, _ := res.(int64)
-	if count == 1 {
-		secs := int(ttl.Seconds())
-		if secs < 1 {
-			secs = 3600
-		}
-		_, _ = c.execute("EXPIRE", key, strconv.Itoa(secs))
-	}
 	return count, nil
 }
 
@@ -367,8 +419,8 @@ func (c *RESPClient) SetBureauCache(_ context.Context, panHash string, data []by
 	if secs < 1 {
 		secs = 86400
 	}
-	_, _ = c.execute("SET", key, string(data), "EX", strconv.Itoa(secs))
-	return nil
+	_, err := c.execute("SET", key, string(data), "EX", strconv.Itoa(secs))
+	return err
 }
 
 func (c *RESPClient) GetIdempotency(_ context.Context, operation, key string) ([]byte, error) {
@@ -389,6 +441,6 @@ func (c *RESPClient) SetIdempotency(_ context.Context, operation, key string, da
 	if secs < 1 {
 		secs = 3600
 	}
-	_, _ = c.execute("SET", idemKey, string(data), "EX", strconv.Itoa(secs))
-	return nil
+	_, err := c.execute("SET", idemKey, string(data), "EX", strconv.Itoa(secs))
+	return err
 }

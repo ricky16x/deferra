@@ -43,18 +43,18 @@
   </header>
 
   <!-- NAVIGATION TABS -->
-  <nav class="tab-bar">
-    <button class="tab-btn active" data-tab="tab-overview">Overview</button>
-    <button class="tab-btn" data-tab="tab-requests">Checkout Requests</button>
-    <button class="tab-btn" data-tab="tab-loans">Loans</button>
-    <button class="tab-btn" data-tab="tab-customers">Customers</button>
-    <button class="tab-btn" data-tab="tab-merchants">Merchants</button>
-    <button class="tab-btn" data-tab="tab-repayments">Repayments & Returns</button>
-    <button class="tab-btn" data-tab="tab-ledger">Ledger</button>
-    <button class="tab-btn" data-tab="tab-diagnostics">Diagnostics</button>
-    <button class="tab-btn" data-tab="tab-testrunner">🚀 Test Runner</button>
-    <button class="tab-btn" data-tab="tab-inspector">Order Inspector</button>
-    <button class="tab-btn" data-tab="tab-controls">Controls & Faults</button>
+  <nav class="tab-bar" role="tablist" aria-label="Operations Dashboard Sections">
+    <button class="tab-btn active" role="tab" aria-selected="true" aria-controls="tab-overview" data-tab="tab-overview">Overview</button>
+    <button class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-requests" data-tab="tab-requests">Checkout Requests</button>
+    <button class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-loans" data-tab="tab-loans">Loans</button>
+    <button class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-customers" data-tab="tab-customers">Customers</button>
+    <button class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-merchants" data-tab="tab-merchants">Merchants</button>
+    <button class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-repayments" data-tab="tab-repayments">Repayments & Returns</button>
+    <button class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-ledger" data-tab="tab-ledger">Ledger</button>
+    <button class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-diagnostics" data-tab="tab-diagnostics">Diagnostics</button>
+    <button class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-testrunner" data-tab="tab-testrunner">🚀 Test Runner</button>
+    <button class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-inspector" data-tab="tab-inspector">Order Inspector</button>
+    <button class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-controls" data-tab="tab-controls">Controls & Faults</button>
   </nav>
 
   <main class="content-container">
@@ -916,11 +916,11 @@
   </main>
 
   <!-- LOAN DETAILS MODAL -->
-  <div id="loan-details-modal" class="modal-backdrop" style="display: none;">
+  <div id="loan-details-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modal-loan-title" style="display: none;">
     <div class="modal-content modal-lg">
       <div class="card-header">
         <h3 id="modal-loan-title">Loan Details</h3>
-        <button class="btn btn-secondary btn-sm" onclick="closeModal('loan-details-modal')">✕</button>
+        <button class="btn btn-secondary btn-sm" aria-label="Close loan details modal" onclick="closeModal('loan-details-modal')">✕</button>
       </div>
       <div id="modal-loan-content" class="mt-2">
         <!-- Rendered by JS -->
@@ -929,11 +929,11 @@
   </div>
 
   <!-- CUSTOMER DETAILS MODAL -->
-  <div id="customer-details-modal" class="modal-backdrop" style="display: none;">
+  <div id="customer-details-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modal-customer-title" style="display: none;">
     <div class="modal-content">
       <div class="card-header">
         <h3 id="modal-customer-title">Customer Profile</h3>
-        <button class="btn btn-secondary btn-sm" onclick="closeModal('customer-details-modal')">✕</button>
+        <button class="btn btn-secondary btn-sm" aria-label="Close customer profile modal" onclick="closeModal('customer-details-modal')">✕</button>
       </div>
       <div id="modal-customer-content" class="mt-2">
         <!-- Rendered by JS -->
@@ -942,11 +942,11 @@
   </div>
 
   <!-- MERCHANT DETAILS MODAL -->
-  <div id="merchant-details-modal" class="modal-backdrop" style="display: none;">
+  <div id="merchant-details-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modal-merchant-title" style="display: none;">
     <div class="modal-content">
       <div class="card-header">
         <h3 id="modal-merchant-title">Merchant Details</h3>
-        <button class="btn btn-secondary btn-sm" onclick="closeModal('merchant-details-modal')">✕</button>
+        <button class="btn btn-secondary btn-sm" aria-label="Close merchant details modal" onclick="closeModal('merchant-details-modal')">✕</button>
       </div>
       <div id="modal-merchant-content" class="mt-2">
         <!-- Rendered by JS -->
@@ -955,11 +955,11 @@
   </div>
 
   <!-- AUTHENTICATION MODAL -->
-  <div id="auth-modal" class="modal-backdrop" style="display: none;">
+  <div id="auth-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modal-auth-title" style="display: none;">
     <div class="modal-content">
       <div class="card-header">
-        <h3>Operations Admin Authentication</h3>
-        <button class="btn btn-secondary btn-sm" onclick="closeModal('auth-modal')">✕</button>
+        <h3 id="modal-auth-title">Operations Admin Authentication</h3>
+        <button class="btn btn-secondary btn-sm" aria-label="Close authentication modal" onclick="closeModal('auth-modal')">✕</button>
       </div>
       <div class="mt-1">
         <p><strong>Why is an Admin Token required?</strong></p>

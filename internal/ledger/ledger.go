@@ -105,7 +105,7 @@ func (req *PostingRequest) Validate() error {
 	var totalCredit money.Money
 
 	for _, e := range req.Entries {
-		if (e.Debit <= 0 && e.Credit <= 0) || (e.Debit > 0 && e.Credit > 0) {
+		if e.Debit < 0 || e.Credit < 0 || (e.Debit == 0 && e.Credit == 0) || (e.Debit > 0 && e.Credit > 0) {
 			return ErrInvalidEntryAmount
 		}
 		if e.AccountID <= 0 && (strings.TrimSpace(e.AccountType) == "" || strings.TrimSpace(e.OwnerID) == "") {
@@ -516,6 +516,7 @@ func NewHandler(store Store) http.Handler {
 }
 
 func (h *Handler) handleRecordPosting(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var req PostingRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})

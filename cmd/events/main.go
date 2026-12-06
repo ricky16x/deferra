@@ -78,6 +78,64 @@ func (s *PGOutboxStore) MarkPublished(ctx context.Context, id int64) error {
 	return err
 }
 
+// RelayBatchTx claims unpublished rows with FOR UPDATE SKIP LOCKED inside a real transaction,
+// publishes them to Kafka, and marks them published before committing.
+func (s *PGOutboxStore) RelayBatchTx(ctx context.Context, producer kafkax.Producer, limit int) (int, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx)
+
+	rows, err := tx.Query(ctx, `
+		SELECT id, topic, event_key, payload
+		FROM outbox
+		WHERE published_at IS NULL
+		ORDER BY id ASC
+		LIMIT $1
+		FOR UPDATE SKIP LOCKED
+	`, limit)
+	if err != nil {
+		return 0, err
+	}
+
+	var records []OutboxRecord
+	for rows.Next() {
+		var rec OutboxRecord
+		if err := rows.Scan(&rec.ID, &rec.Topic, &rec.EventKey, &rec.Payload); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		records = append(records, rec)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, err
+	}
+	rows.Close()
+
+	if len(records) == 0 {
+		return 0, nil
+	}
+
+	published := 0
+	for _, rec := range records {
+		if err := producer.Publish(ctx, rec.Topic, rec.EventKey, rec.Payload); err != nil {
+			_ = tx.Commit(ctx)
+			return published, fmt.Errorf("publish outbox record %d: %w", rec.ID, err)
+		}
+		if _, err := tx.Exec(ctx, `UPDATE outbox SET published_at = NOW() WHERE id = $1`, rec.ID); err != nil {
+			return published, fmt.Errorf("mark published outbox record %d: %w", rec.ID, err)
+		}
+		published++
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	return published, nil
+}
+
 // MemOutboxStore is an in-memory outbox store for testing.
 type MemOutboxStore struct {
 	mu      sync.Mutex
@@ -124,6 +182,11 @@ func (m *MemOutboxStore) IsMarked(id int64) bool {
 // RelayBatch fetches unpublished outbox records and publishes them to Kafka.
 // It guarantees at-least-once delivery: if publishing fails, the record is NOT marked published.
 func RelayBatch(ctx context.Context, store OutboxStore, producer kafkax.Producer, limit int) (int, error) {
+	if txRelayer, ok := store.(interface {
+		RelayBatchTx(ctx context.Context, producer kafkax.Producer, limit int) (int, error)
+	}); ok {
+		return txRelayer.RelayBatchTx(ctx, producer, limit)
+	}
 	records, err := store.FetchUnpublished(ctx, limit)
 	if err != nil {
 		return 0, fmt.Errorf("outbox fetch: %w", err)
@@ -425,8 +488,9 @@ func main() {
 		slog.Info("starting bureau furnisher consumer", "topic", kafkax.TopicBureauFurnish)
 		err := consumer.Consume(ctx, func(msgCtx context.Context, msg kafkax.Message) error {
 			if err := furnisher.ProcessEvent(msgCtx, msg); err != nil {
-				slog.Error("error processing bureau furnish message", "key", msg.Key, "error", err)
-				return err
+				slog.Error("error processing bureau furnish message", "key", msg.Key, "offset", msg.Offset, "error", err)
+				// Do not kill the consumer loop on a single poison/transient message
+				return nil
 			}
 			return nil
 		})
