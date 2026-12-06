@@ -337,11 +337,17 @@ func TestAdminIntakeMaintenanceMode(t *testing.T) {
 
 	// 3. Turn intake back on
 	intakeOnBody := []byte(`{"enabled": true}`)
-	respOn, err := http.Post(handlerSvr.URL+"/admin/intake", "application/json", bytes.NewReader(intakeOnBody))
+	reqOn, _ := http.NewRequest(http.MethodPost, handlerSvr.URL+"/admin/intake", bytes.NewReader(intakeOnBody))
+	reqOn.Header.Set("Content-Type", "application/json")
+	reqOn.Header.Set("X-Admin-Token", "test_admin_token")
+	respOn, err := http.DefaultClient.Do(reqOn)
 	if err != nil {
 		t.Fatalf("intake on failed: %v", err)
 	}
 	defer respOn.Body.Close()
+	if respOn.StatusCode != http.StatusOK {
+		t.Errorf("expected 200 for intake restore, got %d", respOn.StatusCode)
+	}
 
 	// 4. Application succeeds again
 	req2 := createSignedRequest(t, http.MethodPost, handlerSvr.URL+"/v1/applications", merchantID, secret, validBody, now, "nonce_maint_2")

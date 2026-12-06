@@ -1760,6 +1760,34 @@ async function injectFault(action, delayMs) {
 // ==========================================
 // WEBSOCKET & SSE STREAMING
 // ==========================================
+let statsPollInterval = null;
+let streamReconnectTimer = null;
+let streamRetryCount = 0;
+
+function startStatsPolling() {
+  if (statsPollInterval !== null) return;
+  statsPollInterval = setInterval(pollStats, 2000);
+}
+
+function stopStatsPolling() {
+  if (statsPollInterval !== null) {
+    clearInterval(statsPollInterval);
+    statsPollInterval = null;
+  }
+}
+
+function scheduleStreamReconnect(fn) {
+  if (streamReconnectTimer !== null) {
+    clearTimeout(streamReconnectTimer);
+  }
+  const delay = Math.min(30000, 1000 * Math.pow(2, streamRetryCount));
+  streamRetryCount = Math.min(streamRetryCount + 1, 10);
+  streamReconnectTimer = setTimeout(() => {
+    streamReconnectTimer = null;
+    fn();
+  }, delay);
+}
+
 function connectStream() {
   const wsDot = document.getElementById("ws-dot");
   const wsStatus = document.getElementById("ws-status");
@@ -1776,6 +1804,8 @@ function connectStream() {
 
   if (ws) {
     ws.onopen = () => {
+      streamRetryCount = 0;
+      stopStatsPolling();
       if (wsDot) wsDot.className = "status-dot connected";
       if (wsStatus) wsStatus.textContent = "LIVE STREAM";
     };
@@ -1808,6 +1838,8 @@ function connectSSE() {
   try {
     const evtSource = new EventSource("/api/stream");
     evtSource.onopen = () => {
+      streamRetryCount = 0;
+      stopStatsPolling();
       if (wsDot) wsDot.className = "status-dot connected";
       if (wsStatus) wsStatus.textContent = "SSE LIVE";
     };
@@ -1821,10 +1853,12 @@ function connectSSE() {
       if (wsDot) wsDot.className = "status-dot";
       if (wsStatus) wsStatus.textContent = "POLLING";
       evtSource.close();
-      setInterval(pollStats, 2000);
+      startStatsPolling();
+      scheduleStreamReconnect(connectStream);
     };
   } catch (err) {
-    setInterval(pollStats, 2000);
+    startStatsPolling();
+    scheduleStreamReconnect(connectStream);
   }
 }
 
