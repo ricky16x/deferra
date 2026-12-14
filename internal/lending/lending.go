@@ -1282,7 +1282,7 @@ func (s *PGStore) ProcessReturnTx(
 		return nil, nil, err
 	}
 
-	return &ProcessReturnResponse{
+	resp := &ProcessReturnResponse{
 		ReturnID:         req.ReturnID,
 		LoanID:           loan.ID,
 		Amount:           R,
@@ -1290,14 +1290,16 @@ func (s *PGStore) ProcessReturnTx(
 		ExcessRefund:     E,
 		NewPrincipal:     newPrincipal,
 		LoanState:        newState,
-	}, &ReturnLedgerInfo{
+	}
+	ledgerInfo := &ReturnLedgerInfo{
 		CustomerID:       loan.CustomerID,
 		MerchantID:       loan.MerchantID,
 		PrincipalReduced: P,
 		ExcessRefund:     E,
 		Clawback:         clawback,
 		MDRReversal:      mdrReversal,
-	}, nil
+	}
+	return resp, ledgerInfo, nil
 }
 
 func (s *PGStore) GetOutboxEvents(ctx context.Context, topic string) ([]OutboxEvent, error) {
@@ -2069,7 +2071,7 @@ func (m *MemStore) ProcessReturnTx(
 	})
 	m.nextEventID++
 
-	return &ProcessReturnResponse{
+	resp := &ProcessReturnResponse{
 		ReturnID:         req.ReturnID,
 		LoanID:           loan.ID,
 		Amount:           R,
@@ -2077,14 +2079,16 @@ func (m *MemStore) ProcessReturnTx(
 		ExcessRefund:     E,
 		NewPrincipal:     newPrincipal,
 		LoanState:        newState,
-	}, &ReturnLedgerInfo{
+	}
+	ledgerInfo := &ReturnLedgerInfo{
 		CustomerID:       loan.CustomerID,
 		MerchantID:       loan.MerchantID,
 		PrincipalReduced: P,
 		ExcessRefund:     E,
 		Clawback:         clawback,
 		MDRReversal:      mdrReversal,
-	}, nil
+	}
+	return resp, ledgerInfo, nil
 }
 
 func (m *MemStore) GetOutboxEvents(_ context.Context, topic string) ([]OutboxEvent, error) {
@@ -2861,7 +2865,7 @@ func replayReturn(r *Return, loan *Loan, outstanding money.Money) (*ProcessRetur
 	if err != nil {
 		return nil, nil, fmt.Errorf("compute mdr reversal: %w", err)
 	}
-	return &ProcessReturnResponse{
+	resp := &ProcessReturnResponse{
 		ReturnID:         r.ReturnID,
 		LoanID:           r.LoanID,
 		Amount:           r.Amount,
@@ -2869,14 +2873,16 @@ func replayReturn(r *Return, loan *Loan, outstanding money.Money) (*ProcessRetur
 		ExcessRefund:     r.ExcessRefund,
 		NewPrincipal:     outstanding,
 		LoanState:        loan.State,
-	}, &ReturnLedgerInfo{
+	}
+	ledgerInfo := &ReturnLedgerInfo{
 		CustomerID:       loan.CustomerID,
 		MerchantID:       loan.MerchantID,
 		PrincipalReduced: r.PrincipalReduced,
 		ExcessRefund:     r.ExcessRefund,
 		Clawback:         clawback,
 		MDRReversal:      mdrReversal,
-	}, nil
+	}
+	return resp, ledgerInfo, nil
 }
 
 // ProcessReturn handles return of goods per Spec Section 2.7:
