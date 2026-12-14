@@ -456,3 +456,60 @@ func TestIdempotentAcceptOffer(t *testing.T) {
 		t.Errorf("expected exposure %v, got %v", amount, exp)
 	}
 }
+
+// TestEarlyRepaymentAndCustomerRecord verifies that a loan can be paid off once during the free
+// period, and that a customer stops being new with their first loan.
+func TestEarlyRepaymentAndCustomerRecord(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)
+	store := lending.NewMemStore()
+	ledgerStore := ledger.NewMemStore()
+	svc := lending.NewService(store, lending.NewDirectLedgerClient(ledgerStore), simclock.NewFixedClock(now))
+
+	if rec, _ := store.GetCustomerRecord(ctx, "cust_r", now); !rec.History.IsNewCustomer {
+		t.Error("a customer without loans must be new")
+	}
+	loan, err := store.CreatePendingLoan(ctx, lending.Loan{OrderID: "ord_r", CustomerID: "cust_r", MerchantID: "m", Principal: 500000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.RepayEarly(ctx, loan.ID, lending.RepaymentRequest{Amount: 500000}); !errors.Is(err, lending.ErrRepaymentNotAllowed) {
+		t.Errorf("unfunded loan: expected ErrRepaymentNotAllowed, got %v", err)
+	}
+	_ = store.ActivateLoan(ctx, loan.ID, now, []byte(`{}`))
+	_ = store.CommitExposureIncrease(ctx, "cust_r", 500000)
+	if rec, _ := store.GetCustomerRecord(ctx, "cust_r", now); rec.History.IsNewCustomer || rec.LoansCount != 1 || rec.History.LoansCompleted != 0 {
+		t.Errorf("customer with an open first loan: %+v", rec)
+	}
+
+	if _, err := svc.RepayEarly(ctx, loan.ID, lending.RepaymentRequest{Amount: 499999}); !errors.Is(err, lending.ErrInvalidRepayment) {
+		t.Errorf("partial repayment: expected ErrInvalidRepayment, got %v", err)
+	}
+	for i, want := range []money.Money{500000, 0} {
+		resp, err := svc.RepayEarly(ctx, loan.ID, lending.RepaymentRequest{Amount: 600000})
+		if err != nil || resp.AmountCollected != want || resp.LoanState != lending.StateClosed {
+			t.Errorf("repayment %d: %+v, %v", i, resp, err)
+		}
+	}
+	if cash, _, _, _ := ledgerStore.GetAccountBalance(ctx, ledger.AccountTypeCash, "platform"); cash != 500000 {
+		t.Errorf("collected %d in total, want 500000", cash)
+	}
+	if exp, _ := store.GetCustomerExposure(ctx, "cust_r"); exp != 0 {
+		t.Errorf("exposure %d after repayment", exp)
+	}
+}
+
+// TestStaleAmountIsNotPosted verifies that a ledger posting based on an outdated principal is refused.
+func TestStaleAmountIsNotPosted(t *testing.T) {
+	ctx := context.Background()
+	store := lending.NewMemStore()
+	loan, _ := store.CreatePendingLoan(ctx, lending.Loan{OrderID: "o", CustomerID: "c", Principal: 1000})
+	posted := false
+	err := store.ApplyLoanUpdate(ctx, lending.LoanUpdate{
+		LoanID: loan.ID, ExpectState: lending.StatePendingFunding, ExpectPrincipal: 900,
+		PostLedger: func(context.Context) error { posted = true; return nil },
+	})
+	if !errors.Is(err, lending.ErrLoanStateChanged) || posted {
+		t.Errorf("err=%v posted=%v", err, posted)
+	}
+}

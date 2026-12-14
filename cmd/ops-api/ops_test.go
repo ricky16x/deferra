@@ -784,3 +784,35 @@ func TestOpsServer_CheckAdminAuthHardening(t *testing.T) {
 		t.Fatalf("expected 200 for valid Bearer token, got %d", recValid.Code)
 	}
 }
+
+func TestCountVerifierChecks(t *testing.T) {
+	out := "[verifier] Check  1/16: Ledger balance ... PASS\n[verifier] Check  2/16: One loan ... FAIL\n" +
+		"1   | Ledger balance | PASS     | ok\n2   | One loan | FAIL     | bad\n"
+	if p, f := countVerifierChecks(out); p != 1 || f != 1 {
+		t.Fatalf("expected 1 passed and 1 failed, got %d and %d", p, f)
+	}
+}
+
+func TestOpsServer_ControlFailuresAreReported(t *testing.T) {
+	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "boom", http.StatusInternalServerError)
+	}))
+	defer down.Close()
+	server := NewServer(NewOpsState(), t.TempDir(), t.TempDir())
+	server.SetAdminToken("tok")
+	server.SetServiceURLs(down.URL, down.URL, down.URL, down.URL, down.URL)
+	mux := server.Routes()
+
+	for url, body := range map[string]string{
+		"/api/controls/fault": `{"action":"slow_bureau"}`,
+		"/api/controls/clock": `{"action":"advance","duration":"1d"}`,
+	} {
+		req := httptest.NewRequest("POST", url, strings.NewReader(body))
+		req.Header.Set("X-Admin-Token", "tok")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadGateway {
+			t.Errorf("%s: expected 502 when the service fails, got %d", url, rec.Code)
+		}
+	}
+}

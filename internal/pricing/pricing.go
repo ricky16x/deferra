@@ -2,6 +2,7 @@ package pricing
 
 import (
 	"errors"
+	"time"
 
 	"github.com/ricky16x/deferra/internal/money"
 	"github.com/ricky16x/deferra/internal/scorecard"
@@ -93,7 +94,7 @@ func CalculatePricing(score float64, input scorecard.EvaluationInput, cfg scorec
 		AllowedTenors:    tierDef.AllowedTenors,
 	}
 
-	// Spec Section 2.2: Customers new to us are capped at Tier 3 pricing until their first loan is closed.
+	// Spec Section 2.2: Customers new to us are capped at Tier 3 pricing until they have taken their first loan (DECISIONS.md #10).
 	if input.History.IsNewCustomer && tierDef.Tier < 3 {
 		res.Tier = 3
 		res.InterestFreeDays = 45
@@ -169,6 +170,15 @@ func CalculatePricing(score float64, input scorecard.EvaluationInput, cfg scorec
 		}
 	}
 
+	// Nothing left to finance: an approval would create a zero-principal loan.
+	if financed <= 0 {
+		return PricingResult{
+			Status:           scorecard.OutcomeDeclined,
+			CappedByAfford:   res.CappedByAfford,
+			CappedByExposure: res.CappedByExposure,
+		}, nil
+	}
+
 	res.FinancedAmount = financed
 	res.DownPayment = downPayment
 
@@ -176,30 +186,36 @@ func CalculatePricing(score float64, input scorecard.EvaluationInput, cfg scorec
 	freeEndDate := input.AsOf.AddDate(0, 0, res.InterestFreeDays)
 	res.InterestFreeEnd = freeEndDate.Format("2006-01-02")
 
-	// Generate offers for each allowed tenor (Spec Section 2.4 & 6.1)
-	if financed > 0 {
-		offers := make([]TenorOffer, len(res.AllowedTenors))
-		for i, tenor := range res.AllowedTenors {
-			emi, _ := money.ComputeEMI(financed, res.AnnualRateBps, tenor)
-			catchUp, _ := money.ComputeCatchUpInterestFlat(financed, res.InterestFreeDays, res.AnnualRateBps)
-			sched, _ := money.GenerateSchedule(financed, res.AnnualRateBps, tenor, freeEndDate, catchUp)
-
-			totalPayable := financed
-			if sched != nil {
-				totalPayable = sched.TotalPayable
-			}
-
-			offers[i] = TenorOffer{
-				TenorMonths:     tenor,
-				EMI:             emi,
-				CatchUpInterest: catchUp,
-				TotalPayable:    totalPayable,
-			}
-		}
-		res.Offers = offers
-	}
+	res.Offers = BuildOffers(financed, res.AnnualRateBps, res.InterestFreeDays, res.AllowedTenors, freeEndDate)
 
 	return res, nil
+}
+
+// BuildOffers computes the repayment terms for each allowed tenor (Spec Section 2.4 & 6.1).
+// The result depends only on its inputs, so a stored decision can be turned back into its offers.
+func BuildOffers(financed money.Money, rate money.RateBps, freeDays int, tenors []int, freeEnd time.Time) []TenorOffer {
+	if financed <= 0 {
+		return []TenorOffer{}
+	}
+	offers := make([]TenorOffer, len(tenors))
+	for i, tenor := range tenors {
+		emi, _ := money.ComputeEMI(financed, rate, tenor)
+		catchUp, _ := money.ComputeCatchUpInterestFlat(financed, freeDays, rate)
+		sched, _ := money.GenerateSchedule(financed, rate, tenor, freeEnd, catchUp)
+
+		totalPayable := financed
+		if sched != nil {
+			totalPayable = sched.TotalPayable
+		}
+
+		offers[i] = TenorOffer{
+			TenorMonths:     tenor,
+			EMI:             emi,
+			CatchUpInterest: catchUp,
+			TotalPayable:    totalPayable,
+		}
+	}
+	return offers
 }
 
 // findMaxFinancedForEMI binary searches for the maximum principal whose 6-month EMI does not exceed maxEMI.

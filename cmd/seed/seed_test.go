@@ -12,6 +12,7 @@ import (
 
 	"github.com/ricky16x/deferra/internal/bureau"
 	"github.com/ricky16x/deferra/internal/lending"
+	"github.com/ricky16x/deferra/internal/money"
 )
 
 var panRegex = regexp.MustCompile(`^[A-Z]{5}[0-9]{4}[A-Z]$`)
@@ -315,5 +316,21 @@ func TestWriteFiles(t *testing.T) {
 	}
 	if sLineCount != 10 {
 		t.Errorf("expected 10 lines in shop_behavior.jsonl, got %d", sLineCount)
+	}
+}
+
+// TestSeededExposureWithinCap verifies the cap when customers have several seeded loans.
+func TestSeededExposureWithinCap(t *testing.T) {
+	asOf := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	profiles, _, _, _ := GenerateProfiles(42, 50, asOf)
+	merchants := GenerateMerchants(42, 5, GenerateShopBehaviors(42, 5))
+	total := make(map[string]money.Money)
+	for _, b := range GenerateReturningLoans(42, 500, profiles, merchants, asOf) {
+		total[b.Loan.CustomerID] += b.Exposure
+	}
+	for id, exp := range total {
+		if exp > 5000000 {
+			t.Errorf("customer %s seeded with exposure %d", id, exp)
+		}
 	}
 }

@@ -106,18 +106,12 @@ func (c *FranzConsumer) Consume(ctx context.Context, handler HandlerFunc) error 
 		if fetches.IsClientClosed() {
 			return nil
 		}
-		if err := fetches.Err(); err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				return err
-			}
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(500 * time.Millisecond):
-			}
-			continue
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 
+		// One partition may fail while others deliver. The delivered records must still be handled:
+		// the client has already moved past them and would not return them again.
 		iter := fetches.RecordIter()
 		for !iter.Done() {
 			record := iter.Next()
@@ -132,6 +126,14 @@ func (c *FranzConsumer) Consume(ctx context.Context, handler HandlerFunc) error 
 				return err
 			}
 			_ = c.client.CommitRecords(ctx, record)
+		}
+
+		if fetches.Err() != nil {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(500 * time.Millisecond):
+			}
 		}
 	}
 }

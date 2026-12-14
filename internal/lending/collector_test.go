@@ -123,7 +123,7 @@ func TestFreePeriodEndConversionWithCatchUpInterest(t *testing.T) {
 	_ = store.ActivateLoan(ctx, loan.ID, baseTime, []byte(`{}`))
 
 	// Configure auto-debit to fail
-	collector.SetFailDebitFunc(func(loanID int64, attempt int) bool {
+	collector.SetFailDebitFunc(func(loanID int64, _, attempt int) bool {
 		return attempt == 0
 	})
 
@@ -219,7 +219,7 @@ func TestInstallmentCollectionOnDueDate(t *testing.T) {
 	}
 
 	// Verify posting exists
-	postingKey := fmt.Sprintf("inst_%d:attempt_1", insts[0].ID)
+	postingKey := fmt.Sprintf("inst_%d:collection", insts[0].ID)
 	posting, err := ledgerStore.GetPostingByKey(ctx, postingKey)
 	if err != nil || posting == nil {
 		t.Fatalf("posting %s not found", postingKey)
@@ -275,7 +275,7 @@ func TestRetriesLateFeeDelinquencyAndDefault(t *testing.T) {
 	})
 
 	// Debits always fail
-	collector.SetFailDebitFunc(func(loanID int64, attempt int) bool {
+	collector.SetFailDebitFunc(func(loanID int64, _, attempt int) bool {
 		return true
 	})
 
@@ -406,7 +406,7 @@ func TestFastForwardEquivalence(t *testing.T) {
 		_ = store.CommitExposureIncrease(ctx, "cust_ff_3", l3.Principal)
 	}
 
-	failFunc := func(loanID int64, attempt int) bool {
+	failFunc := func(loanID int64, _, attempt int) bool {
 		switch loanID {
 		case 1:
 			return false // Always succeeds
@@ -484,5 +484,137 @@ func TestFastForwardEquivalence(t *testing.T) {
 	debB, credB, _ := ledgerStoreB.GetGlobalBalance(ctx)
 	if debA != debB || credA != credB {
 		t.Fatalf("Ledger global balance mismatch A=(%d, %d), B=(%d, %d)", debA, credA, debB, credB)
+	}
+}
+
+// failingUpdateStore simulates a crash between the ledger posting and the lending_db update.
+type failingUpdateStore struct {
+	lending.Store
+	failNext bool
+}
+
+func (s *failingUpdateStore) ApplyLoanUpdate(ctx context.Context, u lending.LoanUpdate) error {
+	if s.failNext {
+		s.failNext = false
+		if err := u.PostLedger(ctx); err != nil {
+			return err
+		}
+		return fmt.Errorf("simulated crash")
+	}
+	return s.Store.ApplyLoanUpdate(ctx, u)
+}
+
+func seedEMILoan(t *testing.T, store lending.Store, due time.Time) (*lending.Loan, money.Money) {
+	t.Helper()
+	ctx := context.Background()
+	principal := money.FromPaise(300000)
+	loan, err := store.CreatePendingLoan(ctx, lending.Loan{
+		OrderID: "ord_emi", CustomerID: "cust_emi", MerchantID: "merch_1", Principal: principal,
+		FreeDays: 30, FreeEndDate: due.AddDate(0, -1, 0), AnnualRateBps: 2400, TenorMonths: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = store.UpdateLoanState(ctx, loan.ID, lending.StateActiveEMI)
+	_ = store.CommitExposureIncrease(ctx, "cust_emi", principal)
+	_ = store.CreateInstallments(ctx, []lending.Installment{{
+		LoanID: loan.ID, Seq: 1, DueDate: due, PrincipalDue: principal, InterestDue: 6000, Status: lending.InstallmentScheduled,
+	}})
+	return loan, principal
+}
+
+// TestCollectionCrashRecoveredOnLaterDay verifies that a collection that reached the ledger but not
+// lending_db is not charged again when it is retried on a later retry day.
+func TestCollectionCrashRecoveredOnLaterDay(t *testing.T) {
+	ctx := context.Background()
+	due := time.Date(2026, 11, 17, 10, 0, 0, 0, time.UTC)
+	store := &failingUpdateStore{Store: lending.NewMemStore()}
+	ledgerStore := ledger.NewMemStore()
+	loan, _ := seedEMILoan(t, store, due)
+	col := lending.NewCollector(store, lending.NewDirectLedgerClient(ledgerStore), simclock.NewFixedClock(due))
+
+	store.failNext = true
+	if err := col.Step(ctx, due); err == nil {
+		t.Fatal("expected the simulated crash to be reported")
+	}
+	if err := col.Step(ctx, due.AddDate(0, 0, 1)); err != nil {
+		t.Fatal(err)
+	}
+
+	debit, _, _, _ := ledgerStore.GetAccountBalance(ctx, ledger.AccountTypeCash, "platform")
+	if debit != 306000 {
+		t.Errorf("customer charged %d paise in total, want 306000", debit)
+	}
+	if l, _ := store.GetLoan(ctx, loan.ID); l.State != lending.StateClosed {
+		t.Errorf("expected CLOSED, got %s", l.State)
+	}
+}
+
+// TestRepeatedAndMissedSweeps verifies that sweeping the same day many times attempts the debit
+// once, and that a collector that misses day +5 still ends up with a LATE installment and one fee.
+func TestRepeatedAndMissedSweeps(t *testing.T) {
+	ctx := context.Background()
+	due := time.Date(2026, 11, 17, 10, 0, 0, 0, time.UTC)
+	store := lending.NewMemStore()
+	loan, _ := seedEMILoan(t, store, due)
+	col := lending.NewCollector(store, lending.NewDirectLedgerClient(ledger.NewMemStore()), simclock.NewFixedClock(due))
+	debits := 0
+	col.SetFailDebitFunc(func(int64, int, int) bool { debits++; return true })
+
+	for _, day := range []int{0, 1, 1, 1, 8, 8, 9} {
+		if err := col.Step(ctx, due.AddDate(0, 0, day)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if debits != 3 {
+		t.Errorf("expected 3 debit attempts (day 0, day 1, final), got %d", debits)
+	}
+	insts, _ := store.GetInstallmentsByLoan(ctx, loan.ID)
+	if insts[0].Status != lending.InstallmentLate || !insts[0].LateFeeCharged {
+		t.Errorf("expected LATE with fee, got %s fee=%v", insts[0].Status, insts[0].LateFeeCharged)
+	}
+	events, _ := store.GetOutboxEvents(ctx, "installment.events")
+	if len(events) != 4 { // 3 failed debits + 1 late fee
+		t.Errorf("expected 4 installment events, got %d", len(events))
+	}
+}
+
+// TestCatchUpProcessesSkippedDays verifies that one late sweep gives the same attempts as daily sweeps.
+func TestCatchUpProcessesSkippedDays(t *testing.T) {
+	ctx := context.Background()
+	due := time.Date(2026, 11, 17, 10, 0, 0, 0, time.UTC)
+	store := lending.NewMemStore()
+	seedEMILoan(t, store, due)
+	col := lending.NewCollector(store, lending.NewDirectLedgerClient(ledger.NewMemStore()), simclock.NewFixedClock(due))
+	var attempts []int
+	col.SetFailDebitFunc(func(_ int64, _, attempt int) bool { attempts = append(attempts, attempt); return true })
+
+	_ = col.CatchUp(ctx, due)
+	_ = col.CatchUp(ctx, due.AddDate(0, 0, 7))
+	if fmt.Sprint(attempts) != "[1 2 3 4]" {
+		t.Errorf("expected attempts [1 2 3 4], got %v", attempts)
+	}
+}
+
+func TestSimulateDebitFailuresMix(t *testing.T) {
+	const n = 20000
+	paidFree, defaulted := 0, 0
+	for id := int64(1); id <= n; id++ {
+		if !lending.SimulateDebitFailures(id, 0, 0) {
+			paidFree++
+			continue
+		}
+		for seq := 1; seq <= 3; seq++ {
+			if lending.SimulateDebitFailures(id, seq, 4) { // even the last attempt fails
+				defaulted++
+				break
+			}
+		}
+	}
+	if pct := paidFree * 100 / n; pct < 32 || pct > 38 {
+		t.Errorf("%d%% pay in the free period, want about 35%%", pct)
+	}
+	if pct := defaulted * 100 / n; pct < 3 || pct > 7 {
+		t.Errorf("%d%% default, want about 5%%", pct)
 	}
 }

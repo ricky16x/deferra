@@ -240,7 +240,11 @@ func (r *OutboxRelayer) Run(ctx context.Context) error {
 			return ctx.Err()
 		case <-ticker.C:
 			if d := r.delayMs.Load(); d > 0 {
-				time.Sleep(time.Duration(d) * time.Millisecond)
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(time.Duration(d) * time.Millisecond):
+				}
 			}
 			count, err := RelayBatch(ctx, r.store, r.producer, 50)
 			if err != nil {
@@ -251,6 +255,9 @@ func (r *OutboxRelayer) Run(ctx context.Context) error {
 		}
 	}
 }
+
+// errPermanent marks furnish failures that a retry cannot fix.
+var errPermanent = errors.New("permanent failure")
 
 // BureauFurnisher consumes bureau.furnish events and updates bureau records via HTTP or Store.
 type BureauFurnisher struct {
@@ -279,7 +286,7 @@ func NewDirectBureauFurnisher(store bureau.Store) *BureauFurnisher {
 func (f *BureauFurnisher) ProcessEvent(ctx context.Context, msg kafkax.Message) error {
 	var payload map[string]any
 	if err := json.Unmarshal(msg.Payload, &payload); err != nil {
-		return fmt.Errorf("invalid json payload: %w", err)
+		return fmt.Errorf("%w: invalid json payload: %w", errPermanent, err)
 	}
 
 	panHash := ""
@@ -294,7 +301,7 @@ func (f *BureauFurnisher) ProcessEvent(ctx context.Context, msg kafkax.Message) 
 	}
 
 	if panHash == "" {
-		return errors.New("bureau furnish: missing pan_hash in message key and payload")
+		return fmt.Errorf("%w: bureau furnish: missing pan_hash in message key and payload", errPermanent)
 	}
 
 	// Build FurnishRequest with sensible defaults
@@ -391,10 +398,38 @@ func (f *BureauFurnisher) ProcessEvent(ctx context.Context, msg kafkax.Message) 
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		respBody, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("bureau furnish failed with status %d: %s", resp.StatusCode, string(respBody))
+		err := fmt.Errorf("bureau furnish failed with status %d: %s", resp.StatusCode, string(respBody))
+		if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
+			return fmt.Errorf("%w: %w", errPermanent, err)
+		}
+		return err
 	}
 
 	return nil
+}
+
+// ProcessWithRetry processes msg, retrying transient failures with backoff until ctx ends.
+// Returning nil lets the consumer commit the offset, so only permanent failures are skipped;
+// giving up on a bureau outage would lose the default or delinquency for good.
+func (f *BureauFurnisher) ProcessWithRetry(ctx context.Context, msg kafkax.Message, initialBackoff time.Duration) error {
+	backoff := initialBackoff
+	for {
+		err := f.ProcessEvent(ctx, msg)
+		if err == nil {
+			return nil
+		}
+		if errors.Is(err, errPermanent) {
+			slog.Error("skipping bureau furnish message", "key", msg.Key, "offset", msg.Offset, "error", err)
+			return nil
+		}
+		slog.Warn("bureau furnish failed, will retry", "key", msg.Key, "offset", msg.Offset, "backoff", backoff, "error", err)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(backoff):
+		}
+		backoff = min(backoff*2, 30*time.Second)
+	}
 }
 
 func main() {
@@ -487,12 +522,7 @@ func main() {
 	go func() {
 		slog.Info("starting bureau furnisher consumer", "topic", kafkax.TopicBureauFurnish)
 		err := consumer.Consume(ctx, func(msgCtx context.Context, msg kafkax.Message) error {
-			if err := furnisher.ProcessEvent(msgCtx, msg); err != nil {
-				slog.Error("error processing bureau furnish message", "key", msg.Key, "offset", msg.Offset, "error", err)
-				// Do not kill the consumer loop on a single poison/transient message
-				return nil
-			}
-			return nil
+			return furnisher.ProcessWithRetry(msgCtx, msg, 500*time.Millisecond)
 		})
 		if err != nil && !errors.Is(err, context.Canceled) {
 			slog.Error("bureau furnisher consumer stopped", "error", err)

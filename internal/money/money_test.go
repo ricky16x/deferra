@@ -1,6 +1,7 @@
 package money_test
 
 import (
+	"math/big"
 	"math/rand"
 	"testing"
 	"time"
@@ -439,5 +440,27 @@ func TestMoneyArithmeticErrors(t *testing.T) {
 	_, err = minMoney.Sub(1)
 	if err != money.ErrArithmeticOverflow {
 		t.Errorf("expected overflow error on Sub, got %v", err)
+	}
+}
+
+func TestScheduleMonthEndDueDates(t *testing.T) {
+	start := time.Date(2027, 1, 31, 0, 0, 0, 0, time.UTC)
+	sched, err := money.GenerateSchedule(money.FromPaise(300000), 2400, 3, start, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []string{"2027-02-28", "2027-03-31", "2027-04-30"} {
+		if got := sched.Installments[i].DueDate.Format("2006-01-02"); got != want {
+			t.Errorf("installment %d due %s, want %s", i+1, got, want)
+		}
+	}
+}
+
+func TestRoundDivBigMatchesRoundDiv(t *testing.T) {
+	for num := int64(-20); num <= 20; num++ {
+		want, _ := money.RoundDiv(num, 3)
+		if got := money.RoundDivBig(big.NewInt(num), big.NewInt(3)).Int64(); got != want {
+			t.Errorf("RoundDivBig(%d, 3) = %d, RoundDiv = %d", num, got, want)
+		}
 	}
 }

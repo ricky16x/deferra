@@ -110,6 +110,7 @@ services:
     container_name: deferra-bureau-service
     environment:
       PORT: 8083
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-deferra_admin_secret_token}
       DATABASE_URL: postgres://bureau_svc:bureau_pass@postgres:5432/bureau_db?sslmode=disable
     depends_on:
       postgres:
@@ -187,11 +188,18 @@ services:
       args:
         SERVICE: collector
     container_name: deferra-collector
+    # /admin/kill (fault injection) exits the process; it must come back to test recovery
+    restart: unless-stopped
     environment:
       PORT: 8086
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-deferra_admin_secret_token}
       DATABASE_URL: postgres://lending_svc:lending_pass@postgres:5432/lending_db?sslmode=disable
       LEDGER_URL: http://ledger-service:8084
-      CLOCK_SPEED: ${CLOCK_SPEED:-1}
+      CLOCK_SPEED: ${CLOCK_SPEED:-}
+      DEBIT_FAILURES: ${DEBIT_FAILURES:-on} # "off": every simulated debit succeeds
+    ports:
+      # used by `make clock` and scripts/crash_test.sh
+      - "127.0.0.1:8086:8086"
     depends_on:
       postgres:
         condition: service_healthy
@@ -209,6 +217,7 @@ services:
     container_name: deferra-events
     environment:
       PORT: 8087
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-deferra_admin_secret_token}
       LENDING_DB_URL: postgres://lending_svc:lending_pass@postgres:5432/lending_db?sslmode=disable
       DECISION_DB_URL: postgres://decision_svc:decision_pass@postgres:5432/decision_db?sslmode=disable
       KAFKA_BROKERS: kafka:9092
@@ -233,6 +242,7 @@ services:
       CHECKOUT_URL: http://checkout-api:8081
       LOAN_URL: http://loan-service:8085
       COLLECTOR_URL: http://collector:8086
+      LOADGEN_PORT: 8088 # control API used by the dashboard
   # ============================================================
   # ops-api (dashboard backend & live operational metrics)
   # ============================================================

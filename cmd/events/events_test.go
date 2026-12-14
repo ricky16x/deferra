@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
@@ -306,5 +307,47 @@ func TestBureauFurnisher_HTTPIntegration(t *testing.T) {
 	}
 	if rep.Tradelines[0].Outstanding != money.FromPaise(1000000) {
 		t.Errorf("expected outstanding 1000000, got %d", rep.Tradelines[0].Outstanding)
+	}
+}
+
+// TestBureauFurnisher_ResolvesCustomerID verifies that events carrying lending's customer ID
+// ("cust_" + PAN hash prefix), as the collector emits them, reach the right individual.
+func TestBureauFurnisher_ResolvesCustomerID(t *testing.T) {
+	ctx := context.Background()
+	store := bureau.NewMemStore()
+	panHash := bureau.HashPAN("ABCDE1234F")
+	_ = store.SeedIndividual(ctx, bureau.Individual{PANHash: panHash, Score: 780, Archetype: bureau.ArchetypePrime}, nil, nil)
+
+	custID := "cust_" + panHash[:10]
+	msg := kafkax.Message{Key: custID, Payload: []byte(`{"event":"customer.defaulted","customer_id":"` + custID + `","loan_id":1,"dpd":90}`)}
+	if err := NewDirectBureauFurnisher(store).ProcessEvent(ctx, msg); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := store.GetReport(ctx, panHash, "tok", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rep.Summary.HasActiveDefault || rep.Score > 480 {
+		t.Errorf("default not recorded: %+v", rep.Summary)
+	}
+}
+
+// TestBureauFurnisher_RetriesTransientFailures verifies that an outage is retried and a rejected message skipped.
+func TestBureauFurnisher_RetriesTransientFailures(t *testing.T) {
+	calls := 0
+	statuses := []int{http.StatusServiceUnavailable, http.StatusInternalServerError, http.StatusOK, http.StatusNotFound}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(statuses[calls])
+		calls++
+	}))
+	defer srv.Close()
+	f := NewBureauFurnisher(srv.URL, srv.Client())
+	msg := kafkax.Message{Key: "k", Payload: []byte(`{"event":"customer.defaulted"}`)}
+
+	if err := f.ProcessWithRetry(context.Background(), msg, time.Millisecond); err != nil || calls != 3 {
+		t.Fatalf("expected success on third call, got err=%v calls=%d", err, calls)
+	}
+	if err := f.ProcessWithRetry(context.Background(), msg, time.Millisecond); err != nil || calls != 4 {
+		t.Fatalf("expected a 404 to be skipped without retry, got err=%v calls=%d", err, calls)
 	}
 }

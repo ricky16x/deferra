@@ -6,7 +6,7 @@ set -euo pipefail
 
 SHOPS="${SHOPS:-20}"
 DURATION="${DURATION:-10s}"
-ADMIN_TOKEN="${ADMIN_TOKEN:-deferra-admin-token}"
+ADMIN_TOKEN="${ADMIN_TOKEN:-deferra_admin_secret_token}"
 OPS_URL="${OPS_URL:-http://localhost:8080}"
 CHECKOUT_URL="${CHECKOUT_URL:-http://localhost:8081}"
 COLLECTOR_URL="${COLLECTOR_URL:-http://localhost:8086}"
@@ -53,7 +53,7 @@ curl -sf -X POST "${COLLECTOR_URL}/admin/kill" \
     -H "X-Admin-Token: ${ADMIN_TOKEN}" >/dev/null 2>&1 || true
 
 # If running under docker compose, restart collector container to simulate orchestrator recovery
-if docker compose ps --services --filter "status=running" 2>/dev/null | grep -q "collector"; then
+if docker compose ps --all --services 2>/dev/null | grep -q "collector"; then
     echo "   -> Docker detected: restarting collector container..."
     sleep 2
     docker compose restart collector >/dev/null 2>&1 || true

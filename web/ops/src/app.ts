@@ -180,14 +180,13 @@ interface LedgerPosting {
 }
 
 interface JobSummary {
-  actual_rate?: number;
   total_orders?: number;
   needs_more_info?: number;
-  accepted?: number;
+  offers_accepted?: number;
   errors?: number;
-  latency_p50_ms?: number;
-  latency_p95_ms?: number;
-  latency_p99_ms?: number;
+  latency_p50?: string;
+  latency_p95?: string;
+  latency_p99?: string;
 }
 
 interface JobRecord {
@@ -197,7 +196,7 @@ interface JobRecord {
   status: string;
   params?: Record<string, unknown>;
   started_at?: string;
-  completed_at?: string;
+  finished_at?: string;
   output?: string;
   error?: string;
   summary?: JobSummary;
@@ -219,6 +218,17 @@ function escapeHtml(val: unknown): string {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
+}
+
+// Error responses are either JSON ({error} or {message}) or plain text.
+async function responseError(res: Response): Promise<string> {
+  const text = (await res.text()).trim();
+  try {
+    const data = JSON.parse(text) as { error?: string; message?: string };
+    return data.message || data.error || res.statusText;
+  } catch {
+    return text || res.statusText;
+  }
 }
 
 function getErrMessage(err: unknown): string {
@@ -819,7 +829,7 @@ async function viewLoanDetails(loanId: string | number): Promise<void> {
       installments?: InstallmentRecord[];
       payments?: PaymentRecord[];
       returns?: ReturnRecord[];
-      postings?: string[];
+      postings?: LedgerPosting[];
       timeline?: string[];
     };
     const l = data.loan || ({} as LoanRecord);
@@ -970,7 +980,7 @@ async function viewLoanDetails(loanId: string | number): Promise<void> {
         <div class="card mt-2">
           <h4>Double-Entry Postings (ledger_db.postings & entries)</h4>
           <ul class="timeline-list mt-1">
-            ${posts.length === 0 ? "<li>No direct ledger postings recorded for this loan ID</li>" : posts.map((p) => `<li><code>${escapeHtml(p)}</code></li>`).join("")}
+            ${posts.length === 0 ? "<li>No direct ledger postings recorded for this loan ID</li>" : posts.map((p) => `<li><code>${escapeHtml(p.idempotency_key)}</code>: ${(p.entries || []).map((e) => escapeHtml(`${e.account_type} (${e.owner_id || "-"}) ${e.debit ? "Dr " + formatPaise(e.debit) : "Cr " + formatPaise(e.credit)}`)).join("; ")}</li>`).join("")}
           </ul>
         </div>
 
@@ -1651,11 +1661,11 @@ async function startVerifierJob(): Promise<void> {
   appendConsole("Submitting 16-point financial invariant verifier job...\n");
   try {
     const res = await adminFetch("/api/jobs/verifier", {});
-    const data = (await res.json()) as JobRecord & { error?: string };
     if (!res.ok) {
-      alert("Failed to start verifier: " + (data.error || res.statusText));
+      alert("Failed to start verifier: " + (await responseError(res)));
       return;
     }
+    const data = (await res.json()) as JobRecord;
     const jobId = data.id || data.job_id;
     if (!jobId) {
       alert("Failed to start verifier: Invalid job response from server");
@@ -1697,11 +1707,11 @@ async function startCustomLoadTest(overrideParams?: LoadTestParams): Promise<voi
       seed,
       scenario
     });
-    const data = (await res.json()) as JobRecord & { error?: string };
     if (!res.ok) {
-      alert("Failed to start load test: " + (data.error || res.statusText));
+      alert("Failed to start load test: " + (await responseError(res)));
       return;
     }
+    const data = (await res.json()) as JobRecord;
     const jobId = data.id || data.job_id;
     if (!jobId) {
       alert("Failed to start load test: Invalid job response from server");
@@ -1774,20 +1784,21 @@ function monitorJob(jobId: string): void {
         }
         if (btnCancel) btnCancel.style.display = "none";
 
-        if (job.summary) {
+        // These tiles describe load tests; verifier results are in the console output.
+        if (job.summary && job.type === "loadtest") {
           if (summaryGrid) summaryGrid.style.display = "grid";
           const th = document.getElementById("res-throughput");
-          if (th) th.textContent = (job.summary.actual_rate || 0).toFixed(1) + " req/s";
+          if (th) th.textContent = ((job.summary.total_orders || 0) / Math.max(1, Number(job.params?.duration_sec) || 1)).toFixed(1) + " req/s";
           const ord = document.getElementById("res-total-orders");
           if (ord) ord.textContent = String(job.summary.total_orders || 0);
           const nmi = document.getElementById("res-nmi");
           if (nmi) nmi.textContent = String(job.summary.needs_more_info || 0);
           const acc = document.getElementById("res-accepted");
-          if (acc) acc.textContent = String(job.summary.accepted || 0);
+          if (acc) acc.textContent = String(job.summary.offers_accepted || 0);
           const errs = document.getElementById("res-errors");
           if (errs) errs.textContent = String(job.summary.errors || 0);
           const lat = document.getElementById("res-latencies");
-          if (lat) lat.textContent = `${job.summary.latency_p50_ms || 0}ms / ${job.summary.latency_p95_ms || 0}ms / ${job.summary.latency_p99_ms || 0}ms`;
+          if (lat) lat.textContent = `${job.summary.latency_p50 || "--"} / ${job.summary.latency_p95 || "--"} / ${job.summary.latency_p99 || "--"}`;
         }
 
         await fetch("/api/refresh", { method: "POST" });
@@ -1804,7 +1815,7 @@ async function loadJobHistory(): Promise<void> {
   try {
     const res = await fetch("/api/jobs");
     if (!res.ok) return;
-    const jobs = (await res.json()) as JobRecord[];
+    const { jobs } = (await res.json()) as { jobs?: JobRecord[] };
     const tbody = document.getElementById("job-history-tbody");
     if (!tbody) return;
 
@@ -1814,10 +1825,10 @@ async function loadJobHistory(): Promise<void> {
     }
 
     tbody.innerHTML = jobs.slice().reverse().map((j) => {
-      const isSuccess = j.status === "COMPLETED";
-      const statusClass = isSuccess ? "badge-green" : (j.status === "RUNNING" ? "badge-blue" : "badge-red");
-      const durationSec = (j.completed_at && j.started_at)
-        ? Math.round((new Date(j.completed_at).getTime() - new Date(j.started_at).getTime()) / 1000) + "s"
+      const isSuccess = j.status === "completed";
+      const statusClass = isSuccess ? "badge-green" : (j.status === "running" ? "badge-blue" : "badge-red");
+      const durationSec = (j.finished_at && j.started_at)
+        ? Math.round((new Date(j.finished_at).getTime() - new Date(j.started_at).getTime()) / 1000) + "s"
         : "running";
       return `
         <tr>
@@ -1932,7 +1943,7 @@ function renderControlLogs(logs: ControlLogRecord[]): void {
   }
   tbody.innerHTML = logs.slice().reverse().map((l) => {
     const isSuccess = l.status === "SUCCESS";
-    const statusClass = isSuccess ? "badge-green" : "badge-red";
+    const statusClass = isSuccess ? "badge-green" : (l.status === "RUNNING" ? "badge-blue" : "badge-red");
     return `
       <tr>
         <td><code>${l.timestamp ? escapeHtml(new Date(l.timestamp).toLocaleTimeString()) : "-"}</code></td>
@@ -1949,8 +1960,8 @@ async function loadRecentLogs(): Promise<void> {
   try {
     const res = await fetch("/api/logs/recent?limit=25");
     if (!res.ok) return;
-    const logs = (await res.json()) as ControlLogRecord[];
-    renderControlLogs(logs);
+    const data = (await res.json()) as { logs?: ControlLogRecord[] };
+    renderControlLogs(data.logs || []);
   } catch (err) {
     console.warn("Failed to load logs:", err);
   }
@@ -1959,9 +1970,8 @@ async function loadRecentLogs(): Promise<void> {
 async function controlShops(action: string, shops?: string[]): Promise<void> {
   try {
     const res = await adminFetch("/api/controls/shops", { action, shops: shops || [] });
-    const data = (await res.json()) as { error?: string };
     if (!res.ok) {
-      alert("Shop Control Error: " + (data.error || res.statusText));
+      alert("Shop Control Error: " + (await responseError(res)));
     }
     await fetch("/api/refresh", { method: "POST" });
     void pollStats();
@@ -1977,9 +1987,8 @@ async function scaleShops(): Promise<void> {
   if (isNaN(count) || count < 0) return;
   try {
     const res = await adminFetch("/api/controls/shops", { action: "scale", count });
-    const data = (await res.json()) as { error?: string };
     if (!res.ok) {
-      alert("Scale Error: " + (data.error || res.statusText));
+      alert("Scale Error: " + (await responseError(res)));
     }
     await fetch("/api/refresh", { method: "POST" });
     void pollStats();
@@ -1992,9 +2001,8 @@ async function scaleShops(): Promise<void> {
 async function toggleIntake(enabled: boolean): Promise<void> {
   try {
     const res = await adminFetch("/api/controls/intake", { enabled });
-    const data = (await res.json()) as { error?: string };
     if (!res.ok) {
-      alert("Intake Control Error: " + (data.error || res.statusText));
+      alert("Intake Control Error: " + (await responseError(res)));
     }
     await fetch("/api/refresh", { method: "POST" });
     void pollStats();
@@ -2010,9 +2018,8 @@ async function controlClock(action: string, speed?: number, duration?: string): 
     if (speed !== undefined) payload.speed = speed;
     if (duration !== undefined) payload.duration = duration;
     const res = await adminFetch("/api/controls/clock", payload);
-    const data = (await res.json()) as { error?: string };
     if (!res.ok) {
-      alert("Clock Control Error: " + (data.error || res.statusText));
+      alert("Clock Control Error: " + (await responseError(res)));
     }
     await fetch("/api/refresh", { method: "POST" });
     void pollStats();
@@ -2027,9 +2034,8 @@ async function injectFault(action: string, delayMs?: number): Promise<void> {
     const payload: { action: string; delay_ms?: number } = { action };
     if (delayMs !== undefined) payload.delay_ms = delayMs;
     const res = await adminFetch("/api/controls/fault", payload);
-    const data = (await res.json()) as { error?: string };
     if (!res.ok) {
-      alert("Fault Injection Error: " + (data.error || res.statusText));
+      alert("Fault Injection Error: " + (await responseError(res)));
     }
     await fetch("/api/refresh", { method: "POST" });
     void pollStats();

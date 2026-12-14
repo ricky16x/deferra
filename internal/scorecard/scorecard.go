@@ -41,6 +41,7 @@ const (
 	ReasonRecentDelinquency     = "RECENT_DELINQUENCY"
 	ReasonScoreBelowThreshold   = "SCORE_BELOW_THRESHOLD"
 	ReasonCombinationCapApplied = "COMBINATION_RISK_CAP"
+	ReasonAffordabilityExceeded = "AFFORDABILITY_EXCEEDED"
 )
 
 // CustomerHistory contains our repayment and loan track record with the customer.
@@ -102,6 +103,20 @@ type EvaluationInput struct {
 	Signals           MerchantSignals      `json:"signals"`
 	Velocity          VelocityCounters     `json:"velocity"`
 	AsOf              time.Time            `json:"as_of"`
+}
+
+// RedactedPAN replaces a valid PAN in stored inputs. It passes the format check, the only use the
+// scorecard makes of the PAN, so that replaying a stored decision still gives the same result.
+const RedactedPAN = "XXXXX0000X"
+
+// Redacted returns a copy of the input that is safe to store: without the customer's PAN.
+func (in EvaluationInput) Redacted() EvaluationInput {
+	if bureau.ValidatePAN(in.PAN) {
+		in.PAN = RedactedPAN
+	} else {
+		in.PAN = "INVALID"
+	}
+	return in
 }
 
 // RuleResult represents the evaluation of one of the 15 scorecard rules.
@@ -508,7 +523,7 @@ func EvaluateScorecard(input EvaluationInput, cfg ScorecardConfig) EvaluationRes
 	if hasHistory {
 		r10.Applicable = true
 		r10.Evidence = histEvidence
-		effectiveLate := float64(input.History.LatePaymentsLast3m)*1.0 + float64(input.History.LatePayments4To12m)*0.6
+		effectiveLate := float64(input.History.LatePaymentsLast3m)*1.0 + float64(input.History.LatePayments4To12m)*0.6 + float64(input.History.LatePaymentsOlder)*0.3
 		switch {
 		case effectiveLate >= 3.0:
 			r10.Rating = 1

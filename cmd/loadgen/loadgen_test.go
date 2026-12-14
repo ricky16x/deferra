@@ -249,3 +249,25 @@ func TestLoadgenController_ControlsAndScaling(t *testing.T) {
 		t.Fatalf("GET /control/status expected 200, got %d", rec.Code)
 	}
 }
+
+// TestRunEndsAtDeadline verifies that a run stops on time even if the per-shop interval is much longer.
+func TestRunEndsAtDeadline(t *testing.T) {
+	start := time.Now()
+	_, err := RunLoadTest(context.Background(), LoadgenConfig{Shops: 50, Rate: 1, Duration: 100 * time.Millisecond, Seed: 42, DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d > 10*time.Second {
+		t.Fatalf("100ms run took %s", d)
+	}
+}
+
+func TestLoadFactor(t *testing.T) {
+	if f := loadFactor(ScenarioConstant, 0); f != 1 {
+		t.Errorf("constant: got %v", f)
+	}
+	lo, mid, hi := loadFactor(ScenarioIncreasing, 0), loadFactor(ScenarioIncreasing, 0.5), loadFactor(ScenarioIncreasing, 1.2)
+	if lo != 0.1 || mid <= lo || mid >= hi || hi != 1 {
+		t.Errorf("increasing: got %v, %v, %v", lo, mid, hi)
+	}
+}

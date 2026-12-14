@@ -37,6 +37,7 @@ var (
 	ErrIndividualNotFound = errors.New("bureau: individual not found in bureau database")
 	ErrInvalidPANFormat   = errors.New("bureau: invalid PAN format")
 	ErrEmptyPANHash       = errors.New("bureau: pan_hash cannot be empty")
+	ErrAmbiguousCustomer  = errors.New("bureau: customer reference matches several individuals")
 
 	panRegex = regexp.MustCompile(`^[A-Z]{5}[0-9]{4}[A-Z]$`)
 )
@@ -51,6 +52,27 @@ func HashPAN(pan string) string {
 	normalized := strings.ToUpper(strings.TrimSpace(pan))
 	h := sha256.Sum256([]byte(normalized))
 	return hex.EncodeToString(h[:])
+}
+
+// customerRefPrefix marks a platform customer ID, "cust_" plus the first customerRefHexLen
+// hex digits of the PAN hash. Lending knows its customers only by this ID, so furnished events carry it.
+const (
+	customerRefPrefix = "cust_"
+	customerRefHexLen = 10
+)
+
+// panHashPrefix returns the PAN hash prefix encoded in a customer ID, or "" if ref is not one.
+func panHashPrefix(ref string) string {
+	hexPart, ok := strings.CutPrefix(ref, customerRefPrefix)
+	if !ok || len(hexPart) != customerRefHexLen {
+		return ""
+	}
+	for _, c := range hexPart {
+		if !strings.ContainsRune("0123456789abcdef", c) {
+			return ""
+		}
+	}
+	return hexPart
 }
 
 // Individual represents a consumer record stored in the bureau database.
@@ -159,8 +181,9 @@ func SummarizeTradelines(score int, tradelines []Tradeline, enquiries []Enquiry,
 			activeCount++
 			totalOutstanding += t.Outstanding
 			totalEMI += t.EMI
+			// Closed accounts are no longer available credit and must not dilute utilisation.
+			totalSanctioned += t.Sanctioned
 		}
-		totalSanctioned += t.Sanctioned
 
 		if t.Status == "defaulted" {
 			hasDefault = true
@@ -362,6 +385,23 @@ func (m *MemStore) Furnish(_ context.Context, req FurnishRequest) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if prefix := panHashPrefix(req.PANHash); prefix != "" {
+		var matches []string
+		for h := range m.individuals {
+			if strings.HasPrefix(h, prefix) {
+				matches = append(matches, h)
+			}
+		}
+		switch len(matches) {
+		case 0:
+			return ErrIndividualNotFound
+		case 1:
+			req.PANHash = matches[0]
+		default:
+			return ErrAmbiguousCustomer
+		}
+	}
+
 	tls := m.tradelines[req.PANHash]
 	updated := false
 
@@ -369,7 +409,7 @@ func (m *MemStore) Furnish(_ context.Context, req FurnishRequest) error {
 		if tls[i].Lender == req.Lender && tls[i].Type == req.Type {
 			tls[i].Outstanding = req.Outstanding
 			tls[i].Status = req.Status
-			tls[i].WorstDPD12m = req.DPD
+			tls[i].WorstDPD12m = max(tls[i].WorstDPD12m, req.DPD) // "worst" never improves on an update
 			tls[i].MissedPayments24m = req.MissedPayments
 			updated = true
 			break
@@ -399,9 +439,7 @@ func (m *MemStore) Furnish(_ context.Context, req FurnishRequest) error {
 	// Update individual score if defaulted
 	if req.Status == "defaulted" || req.Status == "written_off" {
 		if ind, ok := m.individuals[req.PANHash]; ok {
-			if ind.Score > 500 {
-				ind.Score = 480
-			}
+			ind.Score = min(ind.Score, 480)
 			ind.Archetype = ArchetypeSubprime
 		}
 	}
@@ -536,6 +574,9 @@ func (s *PGStore) GetReport(ctx context.Context, panHash, consentToken, requeste
 		t.EMI = money.Money(emi)
 		tls = append(tls, t)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("bureau: read tradelines: %w", err)
+	}
 
 	// 4. Fetch enquiries
 	queryEnq := `SELECT id, pan_hash, requester, purpose, ts FROM enquiries WHERE pan_hash = $1 ORDER BY ts DESC`
@@ -552,6 +593,9 @@ func (s *PGStore) GetReport(ctx context.Context, panHash, consentToken, requeste
 			return nil, fmt.Errorf("bureau: scan enquiry error: %w", err)
 		}
 		enqs = append(enqs, e)
+	}
+	if err := enqRows.Err(); err != nil {
+		return nil, fmt.Errorf("bureau: read enquiries: %w", err)
 	}
 
 	// 5. Compute summary
@@ -575,10 +619,32 @@ func (s *PGStore) Furnish(ctx context.Context, req FurnishRequest) error {
 		return ErrEmptyPANHash
 	}
 
+	// Resolve the individual: by customer ID prefix, or by full PAN hash
+	lookup, arg := `SELECT pan_hash FROM individuals WHERE pan_hash = $1`, req.PANHash
+	if prefix := panHashPrefix(req.PANHash); prefix != "" {
+		lookup, arg = `SELECT pan_hash FROM individuals WHERE pan_hash LIKE $1 || '%' LIMIT 2`, prefix
+	}
+	rows, err := s.pool.Query(ctx, lookup, arg)
+	if err != nil {
+		return fmt.Errorf("bureau: resolve individual: %w", err)
+	}
+	matches, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return fmt.Errorf("bureau: resolve individual: %w", err)
+	}
+	switch len(matches) {
+	case 0:
+		return ErrIndividualNotFound
+	case 1:
+		req.PANHash = matches[0]
+	default:
+		return ErrAmbiguousCustomer
+	}
+
 	// Try updating existing tradeline for this pan_hash, lender, and type first
 	updateQuery := `
 		UPDATE tradelines
-		SET outstanding = $1, status = $2, worst_dpd_12m = $3, missed_payments_24m = $4
+		SET outstanding = $1, status = $2, worst_dpd_12m = GREATEST(worst_dpd_12m, $3), missed_payments_24m = $4
 		WHERE id = (
 			SELECT id FROM tradelines
 			WHERE pan_hash = $5 AND lender = $6 AND type = $7
@@ -594,7 +660,7 @@ func (s *PGStore) Furnish(ctx context.Context, req FurnishRequest) error {
 		query := `
 			INSERT INTO tradelines (individual_id, pan_hash, lender, type, sanctioned, outstanding, emi, opened, status, worst_dpd_12m, missed_payments_24m, source, created_at)
 			VALUES (
-				COALESCE((SELECT id FROM individuals WHERE pan_hash = $1), 0),
+				(SELECT id FROM individuals WHERE pan_hash = $1),
 				$1, $2, $3, $4, $5, $6, NOW(), $7, $8, $9, $10, NOW()
 			)
 		`
@@ -611,7 +677,9 @@ func (s *PGStore) Furnish(ctx context.Context, req FurnishRequest) error {
 
 	// Update individual score if defaulted
 	if req.Status == "defaulted" || req.Status == "written_off" {
-		_, _ = s.pool.Exec(ctx, `UPDATE individuals SET score = LEAST(score, 480), archetype = 'subprime' WHERE pan_hash = $1`, req.PANHash)
+		if _, err := s.pool.Exec(ctx, `UPDATE individuals SET score = LEAST(score, 480), archetype = 'subprime' WHERE pan_hash = $1`, req.PANHash); err != nil {
+			return fmt.Errorf("bureau: downgrade individual: %w", err)
+		}
 	}
 
 	return nil
@@ -632,7 +700,7 @@ func (s *PGStore) GetEnquiries(ctx context.Context, panHash string) ([]Enquiry, 
 		}
 		enqs = append(enqs, e)
 	}
-	return enqs, nil
+	return enqs, rows.Err()
 }
 
 // Handler serves HTTP endpoints for the bureau service.
@@ -732,7 +800,16 @@ func (h *Handler) handleFurnish(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.store.Furnish(r.Context(), req); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		status := http.StatusInternalServerError
+		switch {
+		case errors.Is(err, ErrEmptyPANHash):
+			status = http.StatusBadRequest
+		case errors.Is(err, ErrIndividualNotFound):
+			status = http.StatusNotFound
+		case errors.Is(err, ErrAmbiguousCustomer):
+			status = http.StatusConflict
+		}
+		writeJSON(w, status, map[string]string{"error": err.Error()})
 		return
 	}
 

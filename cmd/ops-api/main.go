@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -30,6 +31,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/ricky16x/deferra/internal/kafkax"
+	"github.com/ricky16x/deferra/internal/lending"
 	"github.com/ricky16x/deferra/internal/money"
 	"github.com/ricky16x/deferra/internal/pgxx"
 	"github.com/ricky16x/deferra/internal/redisx"
@@ -185,7 +187,7 @@ func NewOpsState() *OpsState {
 		ReconciliationPass:    true,
 		OneLoanPerOrderPass:   true,
 		ExposureCapPass:       true,
-		LatestVerifierSummary: "All 16 verification checks PASS",
+		LatestVerifierSummary: "No verifier run yet",
 		OutboxBacklog:         0,
 		KafkaLag:              0,
 		ControlLogs:           make([]ControlLogEntry, 0),
@@ -466,6 +468,30 @@ func parseLoadgenSummary(output string) map[string]any {
 	return res
 }
 
+// snapshot copies the job so it can be read and encoded while the job is still running.
+// The caller must hold the JobManager lock.
+func (j *Job) snapshot() *Job {
+	c := *j
+	c.Summary = maps.Clone(j.Summary)
+	return &c
+}
+
+// countVerifierChecks counts the verifier's per-check progress lines. The results table and the
+// report repeat PASS and FAIL, so counting the bare words would count every check twice.
+func countVerifierChecks(output string) (passed, failed int) {
+	for _, line := range strings.Split(output, "\n") {
+		if !strings.HasPrefix(line, "[verifier] Check") {
+			continue
+		}
+		if strings.HasSuffix(line, "PASS") {
+			passed++
+		} else if strings.HasSuffix(line, "FAIL") {
+			failed++
+		}
+	}
+	return passed, failed
+}
+
 // JobManager coordinates background test and verifier execution safely.
 type JobManager struct {
 	mu           sync.RWMutex
@@ -548,6 +574,7 @@ func (m *JobManager) StartVerifier() (*Job, error) {
 
 	jobCtx, cancel := context.WithCancel(context.Background())
 	m.activeCancel = cancel
+	started := job.snapshot()
 	m.mu.Unlock()
 
 	go func() {
@@ -579,6 +606,8 @@ func (m *JobManager) StartVerifier() (*Job, error) {
 				m.mu.Unlock()
 			}
 			scanErr = scanner.Err()
+			// Keep draining after a scan error, or the process blocks on a full pipe.
+			_, _ = io.Copy(io.Discard, pipeR)
 		}()
 
 		runErr := cmd.Start()
@@ -616,18 +645,18 @@ func (m *JobManager) StartVerifier() (*Job, error) {
 			job.Status = "completed"
 		}
 
-		passes := strings.Count(job.Output, "PASS")
-		fails := strings.Count(job.Output, "FAIL")
+		passes, fails := countVerifierChecks(job.Output)
 		job.Summary["passed_checks"] = passes
 		job.Summary["failed_checks"] = fails
+		finished := job.snapshot()
 		m.mu.Unlock()
 
 		if m.onJobDone != nil {
-			m.onJobDone(job)
+			m.onJobDone(finished)
 		}
 	}()
 
-	return job, nil
+	return started, nil
 }
 
 func (m *JobManager) StartLoadTest(shops int, durationSec int, rate int, seed int, scenario string) (*Job, error) {
@@ -708,6 +737,7 @@ func (m *JobManager) StartLoadTest(shops int, durationSec int, rate int, seed in
 
 	jobCtx, cancel := context.WithCancel(context.Background())
 	m.activeCancel = cancel
+	started := job.snapshot()
 	m.mu.Unlock()
 
 	go func() {
@@ -723,6 +753,7 @@ func (m *JobManager) StartLoadTest(shops int, durationSec int, rate int, seed in
 			"--collector-url", collectorURL,
 			"--data-dir", m.dataDir,
 			"--control-addr", ":8088",
+			"--scenario", scenario,
 		}
 
 		cmd := exec.CommandContext(jobCtx, bin, args...)
@@ -753,6 +784,7 @@ func (m *JobManager) StartLoadTest(shops int, durationSec int, rate int, seed in
 			if err := scanner.Err(); err != nil {
 				slog.Warn("loadtest output scan error", "error", err)
 			}
+			_, _ = io.Copy(io.Discard, pipeR)
 		}()
 
 		runErr := cmd.Start()
@@ -788,14 +820,15 @@ func (m *JobManager) StartLoadTest(shops int, durationSec int, rate int, seed in
 		}
 
 		job.Summary = parseLoadgenSummary(job.Output)
+		finished := job.snapshot()
 		m.mu.Unlock()
 
 		if m.onJobDone != nil {
-			m.onJobDone(job)
+			m.onJobDone(finished)
 		}
 	}()
 
-	return job, nil
+	return started, nil
 }
 
 func (m *JobManager) CancelJob(id string) error {
@@ -813,11 +846,20 @@ func (m *JobManager) CancelJob(id string) error {
 	return errors.New("no matching running job found to cancel")
 }
 
+// loadTestRunning reports whether a load test started from the dashboard is active.
+func (m *JobManager) loadTestRunning() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.activeJob != nil && m.activeJob.Type == "loadtest" && m.activeJob.Status == "running"
+}
+
 func (m *JobManager) ListJobs() []*Job {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	out := make([]*Job, len(m.history))
-	copy(out, m.history)
+	for i, j := range m.history {
+		out[i] = j.snapshot()
+	}
 	return out
 }
 
@@ -826,7 +868,7 @@ func (m *JobManager) GetJob(id string) *Job {
 	defer m.mu.RUnlock()
 	for _, j := range m.history {
 		if j.ID == id {
-			return j
+			return j.snapshot()
 		}
 	}
 	return nil
@@ -877,9 +919,12 @@ func NewServer(state *OpsState, staticDir, reportDir string) *Server {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = s.RefreshFromDB(ctx)
-		if j.Type == "verifier" && j.Status == "completed" {
+		// The verifier exits non-zero when a check fails, so a "failed" job can carry results too.
+		passed, _ := j.Summary["passed_checks"].(int)
+		failed, _ := j.Summary["failed_checks"].(int)
+		if j.Type == "verifier" && passed+failed > 0 {
 			s.state.mu.Lock()
-			s.state.LatestVerifierSummary = fmt.Sprintf("Verifier %s finished (%v passed, %v failed)", j.ID, j.Summary["passed_checks"], j.Summary["failed_checks"])
+			s.state.LatestVerifierSummary = fmt.Sprintf("Verifier %s finished (%d passed, %d failed)", j.ID, passed, failed)
 			s.state.mu.Unlock()
 		}
 	})
@@ -945,9 +990,9 @@ func (s *Server) RefreshFromDB(ctx context.Context) error {
 
 	// 1. Loans by state and total principal
 	rows, err := s.lendingPool.Query(ctx, `
-		SELECT state, COUNT(*), COALESCE(SUM(principal), 0)
-		FROM loans
-		GROUP BY state
+		SELECT l.state, COUNT(*), COALESCE(SUM(`+lending.OutstandingPrincipalSQL+`), 0)::bigint
+		FROM loans l
+		GROUP BY l.state
 	`)
 	if err == nil {
 		defer rows.Close()
@@ -962,9 +1007,7 @@ func (s *Server) RefreshFromDB(ctx context.Context) error {
 			if err := rows.Scan(&st, &count, &principal); err == nil {
 				s.state.LoansByState[st] = int(count)
 				fundedLoans += count
-				if st == "ACTIVE_INTEREST_FREE" || st == "ACTIVE_EMI" || st == "DELINQUENT" {
-					totalPrincipal += principal
-				}
+				totalPrincipal += principal
 			}
 		}
 		s.state.LoansFundedCount = fundedLoans
@@ -1020,7 +1063,10 @@ func (s *Server) RefreshFromDB(ctx context.Context) error {
 	}
 
 	// 5. Populate shops if empty
-	if len(s.state.Shops) == 0 {
+	s.state.mu.RLock()
+	noShops := len(s.state.Shops) == 0
+	s.state.mu.RUnlock()
+	if noShops {
 		mRows, err := s.lendingPool.Query(ctx, `SELECT id, name, category, rating, return_rate FROM merchants LIMIT 1000`)
 		if err == nil {
 			defer mRows.Close()
@@ -1045,7 +1091,7 @@ func (s *Server) RefreshFromDB(ctx context.Context) error {
 
 	// 6. Recent orders
 	ordRows, err := s.lendingPool.Query(ctx, `
-		SELECT id, merchant_id, customer_id, amount, status, created_at
+		SELECT order_id, merchant_id, customer_id, amount, status, created_at
 		FROM orders
 		ORDER BY created_at DESC
 		LIMIT 25
@@ -1138,9 +1184,9 @@ func (s *Server) RefreshFromDB(ctx context.Context) error {
 		`).Scan(&lateFeePaise)
 
 		_ = s.lendingPool.QueryRow(ctx, `
-			SELECT COALESCE(SUM(principal), 0) 
-			FROM loans 
-			WHERE state = 'DEFAULTED'
+			SELECT COALESCE(SUM(principal_due), 0)
+			FROM installments
+			WHERE status = 'DEFAULTED'
 		`).Scan(&creditLossPaise)
 	}
 
@@ -1290,6 +1336,9 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Streaming unsupported", http.StatusInternalServerError)
 		return
 	}
+
+	// The server's write timeout would cut the stream off after a few seconds.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 
 	msgCh := make(chan []byte, 10)
 	s.sseMu.Lock()
@@ -1689,7 +1738,12 @@ func (s *Server) handleControlShops(w http.ResponseWriter, r *http.Request) {
 	s.state.mu.Unlock()
 
 	// Forward to loadgen if reachable before recording SUCCESS
-	if s.loadgenURL != "" {
+	loadgenURL := s.loadgenURL
+	if s.jobMgr != nil && s.jobMgr.loadTestRunning() {
+		// Load tests started from the dashboard run as a child process of this server.
+		loadgenURL = "http://localhost:8088"
+	}
+	if loadgenURL != "" {
 		loadgenReqBody, _ := json.Marshal(map[string]any{
 			"all":   (req.Action == "pause_all" || req.Action == "resume_all" || req.Action == "stop_all" || req.Action == "kill_all"),
 			"shops": req.Shops,
@@ -1709,7 +1763,7 @@ func (s *Server) handleControlShops(w http.ResponseWriter, r *http.Request) {
 			loadgenReqBody, _ = json.Marshal(map[string]any{"shops": req.Count})
 		}
 		if endpoint != "" {
-			reqURL := s.loadgenURL + endpoint
+			reqURL := loadgenURL + endpoint
 			fReq, _ := http.NewRequestWithContext(r.Context(), http.MethodPost, reqURL, bytes.NewReader(loadgenReqBody))
 			fReq.Header.Set("Content-Type", "application/json")
 			fResp, fErr := s.httpClient.Do(fReq)
@@ -1736,6 +1790,33 @@ func (s *Server) handleControlShops(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// postInternal sends a JSON POST with the admin token to another service.
+// Transport errors and HTTP error statuses are both reported as errors.
+func (s *Server) postInternal(ctx context.Context, client *http.Client, target string, body any) error {
+	data, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if s.adminToken != "" {
+		req.Header.Set("X-Admin-Token", s.adminToken)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	return nil
+}
+
 func (s *Server) handleControlIntake(w http.ResponseWriter, r *http.Request) {
 	if !s.checkAdminAuth(w, r) {
 		return
@@ -1753,22 +1834,10 @@ func (s *Server) handleControlIntake(w http.ResponseWriter, r *http.Request) {
 
 	// Call checkout-api /admin/intake
 	if s.checkoutURL != "" {
-		body, _ := json.Marshal(map[string]any{"enabled": enabled})
-		postReq, err := http.NewRequest(http.MethodPost, s.checkoutURL+"/admin/intake", bytes.NewReader(body))
-		if err == nil {
-			postReq.Header.Set("Content-Type", "application/json")
-			if s.adminToken != "" {
-				postReq.Header.Set("X-Admin-Token", s.adminToken)
-			}
-			resp, postErr := s.httpClient.Do(postReq)
-			if postErr != nil || (resp != nil && resp.StatusCode >= 400) {
-				s.state.AddControlLog("intake", "checkout-api", "FAILED", fmt.Sprintf("Failed setting intake: %v", postErr), "")
-				http.Error(w, "checkout-api intake switch failed", http.StatusBadGateway)
-				return
-			}
-			if resp != nil {
-				resp.Body.Close()
-			}
+		if err := s.postInternal(r.Context(), s.httpClient, s.checkoutURL+"/admin/intake", map[string]any{"enabled": enabled}); err != nil {
+			s.state.AddControlLog("intake", "checkout-api", "FAILED", fmt.Sprintf("Failed setting intake: %v", err), "")
+			http.Error(w, "checkout-api intake switch failed", http.StatusBadGateway)
+			return
 		}
 	}
 
@@ -1816,12 +1885,11 @@ func (s *Server) handleControlFault(w http.ResponseWriter, r *http.Request) {
 
 	case "kill_collector":
 		if s.collectorURL != "" {
-			reqURL := s.collectorURL + "/admin/kill"
-			kReq, _ := http.NewRequest(http.MethodPost, reqURL, nil)
-			if s.adminToken != "" {
-				kReq.Header.Set("X-Admin-Token", s.adminToken)
+			if err := s.postInternal(r.Context(), s.httpClient, s.collectorURL+"/admin/kill", map[string]any{}); err != nil {
+				s.state.AddControlLog("kill_collector", "collector", "FAILED", "Kill failed: "+err.Error(), "")
+				http.Error(w, "failed to kill collector: "+err.Error(), http.StatusBadGateway)
+				return
 			}
-			_, _ = s.httpClient.Do(kReq)
 		}
 		s.state.AddControlLog("kill_collector", "collector", "SUCCESS", "Hard kill sent to collector", "")
 
@@ -1831,13 +1899,11 @@ func (s *Server) handleControlFault(w http.ResponseWriter, r *http.Request) {
 			delay = *req.DelayMs
 		}
 		if s.bureauURL != "" {
-			bBody, _ := json.Marshal(map[string]any{"delay_ms": delay})
-			bReq, _ := http.NewRequest(http.MethodPost, s.bureauURL+"/admin/delay", bytes.NewReader(bBody))
-			bReq.Header.Set("Content-Type", "application/json")
-			if s.adminToken != "" {
-				bReq.Header.Set("X-Admin-Token", s.adminToken)
+			if err := s.postInternal(r.Context(), s.httpClient, s.bureauURL+"/admin/delay", map[string]any{"delay_ms": delay}); err != nil {
+				s.state.AddControlLog("slow_bureau", "bureau-service", "FAILED", "Setting bureau delay failed: "+err.Error(), "")
+				http.Error(w, "failed to set bureau delay: "+err.Error(), http.StatusBadGateway)
+				return
 			}
-			_, _ = s.httpClient.Do(bReq)
 		}
 		if delay == 0 {
 			s.state.AddControlLog("reset_bureau", "bureau-service", "SUCCESS", "Bureau delay reset to 0ms", "")
@@ -1851,13 +1917,11 @@ func (s *Server) handleControlFault(w http.ResponseWriter, r *http.Request) {
 			delay = *req.DelayMs
 		}
 		if s.eventsURL != "" {
-			eBody, _ := json.Marshal(map[string]any{"delay_ms": delay})
-			eReq, _ := http.NewRequest(http.MethodPost, s.eventsURL+"/admin/delay", bytes.NewReader(eBody))
-			eReq.Header.Set("Content-Type", "application/json")
-			if s.adminToken != "" {
-				eReq.Header.Set("X-Admin-Token", s.adminToken)
+			if err := s.postInternal(r.Context(), s.httpClient, s.eventsURL+"/admin/delay", map[string]any{"delay_ms": delay}); err != nil {
+				s.state.AddControlLog("delay_kafka", "events", "FAILED", "Setting relay delay failed: "+err.Error(), "")
+				http.Error(w, "failed to set relay delay: "+err.Error(), http.StatusBadGateway)
+				return
 			}
-			_, _ = s.httpClient.Do(eReq)
 		}
 		if delay == 0 {
 			s.state.AddControlLog("reset_kafka", "events", "SUCCESS", "Outbox relay delay reset to 0ms", "")
@@ -1876,6 +1940,9 @@ func (s *Server) handleControlFault(w http.ResponseWriter, r *http.Request) {
 		"action": req.Action,
 	})
 }
+
+// clockAdvanceTimeout matches the collector's own limit for one fast-forward.
+const clockAdvanceTimeout = 5 * time.Minute
 
 func (s *Server) handleControlClock(w http.ResponseWriter, r *http.Request) {
 	if !s.checkAdminAuth(w, r) {
@@ -1899,13 +1966,15 @@ func (s *Server) handleControlClock(w http.ResponseWriter, r *http.Request) {
 			if req.Speed < 1 {
 				req.Speed = 1
 			}
-			body, _ := json.Marshal(map[string]any{"speed": req.Speed})
-			cReq, _ := http.NewRequest(http.MethodPost, s.collectorURL+"/v1/clock/speed", bytes.NewReader(body))
-			cReq.Header.Set("Content-Type", "application/json")
-			_, _ = s.httpClient.Do(cReq)
-			if s.lendingPool != nil {
-				clk := simclock.NewDBClock(s.lendingPool)
-				_ = clk.SetSpeed(r.Context(), req.Speed)
+			err := s.postInternal(r.Context(), s.httpClient, s.collectorURL+"/v1/clock/speed", map[string]any{"speed": req.Speed})
+			if err != nil && s.lendingPool != nil {
+				// Collector down: the clock lives in lending_db, so set it there directly
+				err = simclock.NewDBClock(s.lendingPool).SetSpeed(r.Context(), req.Speed)
+			}
+			if err != nil {
+				s.state.AddControlLog("set_speed", "sim_clock", "FAILED", err.Error(), "")
+				http.Error(w, "clock update failed: "+err.Error(), http.StatusBadGateway)
+				return
 			}
 			s.state.mu.Lock()
 			s.state.ClockSpeed = req.Speed
@@ -1913,13 +1982,15 @@ func (s *Server) handleControlClock(w http.ResponseWriter, r *http.Request) {
 			s.state.AddControlLog("set_speed", "sim_clock", "SUCCESS", fmt.Sprintf("Clock speed set to %d", req.Speed), "")
 
 		case "pause":
-			body, _ := json.Marshal(map[string]any{"paused": true})
-			cReq, _ := http.NewRequest(http.MethodPost, s.collectorURL+"/v1/clock/pause", bytes.NewReader(body))
-			cReq.Header.Set("Content-Type", "application/json")
-			_, _ = s.httpClient.Do(cReq)
-			if s.lendingPool != nil {
-				clk := simclock.NewDBClock(s.lendingPool)
-				_ = clk.SetPaused(r.Context(), true)
+			err := s.postInternal(r.Context(), s.httpClient, s.collectorURL+"/v1/clock/pause", map[string]any{"paused": true})
+			if err != nil && s.lendingPool != nil {
+				// Collector down: the clock lives in lending_db, so set it there directly
+				err = simclock.NewDBClock(s.lendingPool).SetPaused(r.Context(), true)
+			}
+			if err != nil {
+				s.state.AddControlLog("pause_clock", "sim_clock", "FAILED", err.Error(), "")
+				http.Error(w, "clock update failed: "+err.Error(), http.StatusBadGateway)
+				return
 			}
 			s.state.mu.Lock()
 			s.state.ClockPaused = true
@@ -1928,13 +1999,15 @@ func (s *Server) handleControlClock(w http.ResponseWriter, r *http.Request) {
 			s.state.AddControlLog("pause_clock", "sim_clock", "SUCCESS", "Clock paused", "")
 
 		case "resume":
-			body, _ := json.Marshal(map[string]any{"paused": false})
-			cReq, _ := http.NewRequest(http.MethodPost, s.collectorURL+"/v1/clock/pause", bytes.NewReader(body))
-			cReq.Header.Set("Content-Type", "application/json")
-			_, _ = s.httpClient.Do(cReq)
-			if s.lendingPool != nil {
-				clk := simclock.NewDBClock(s.lendingPool)
-				_ = clk.SetPaused(r.Context(), false)
+			err := s.postInternal(r.Context(), s.httpClient, s.collectorURL+"/v1/clock/pause", map[string]any{"paused": false})
+			if err != nil && s.lendingPool != nil {
+				// Collector down: the clock lives in lending_db, so set it there directly
+				err = simclock.NewDBClock(s.lendingPool).SetPaused(r.Context(), false)
+			}
+			if err != nil {
+				s.state.AddControlLog("resume_clock", "sim_clock", "FAILED", err.Error(), "")
+				http.Error(w, "clock update failed: "+err.Error(), http.StatusBadGateway)
+				return
 			}
 			s.state.mu.Lock()
 			s.state.ClockPaused = false
@@ -1946,25 +2019,16 @@ func (s *Server) handleControlClock(w http.ResponseWriter, r *http.Request) {
 			if req.Duration == "" {
 				req.Duration = "1d"
 			}
-			body, _ := json.Marshal(map[string]any{"duration": req.Duration})
-			cReq, _ := http.NewRequest(http.MethodPost, s.collectorURL+"/v1/clock/advance", bytes.NewReader(body))
-			cReq.Header.Set("Content-Type", "application/json")
-			advResp, advErr := s.httpClient.Do(cReq)
-			if advErr == nil && advResp != nil {
-				var clkInfo struct {
-					CurrentSim time.Time `json:"current_sim"`
-					Speed      int       `json:"speed"`
-					Paused     bool      `json:"paused"`
-				}
-				_ = json.NewDecoder(advResp.Body).Decode(&clkInfo)
-				advResp.Body.Close()
-				if !clkInfo.CurrentSim.IsZero() {
-					s.state.mu.Lock()
-					s.state.SimTime = clkInfo.CurrentSim.Format(time.RFC3339)
-					s.state.ClockSimTime = s.state.SimTime
-					s.state.mu.Unlock()
-				}
+			// Fast-forwarding sweeps every simulated day in between and can take far longer than
+			// the normal client and server timeouts.
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(clockAdvanceTimeout))
+			advClient := &http.Client{Timeout: clockAdvanceTimeout}
+			if err := s.postInternal(r.Context(), advClient, s.collectorURL+"/v1/clock/advance", map[string]any{"duration": req.Duration}); err != nil {
+				s.state.AddControlLog("advance_clock", "sim_clock", "FAILED", "Advance failed: "+err.Error(), "")
+				http.Error(w, "clock advance failed: "+err.Error(), http.StatusBadGateway)
+				return
 			}
+			_ = s.RefreshFromDB(r.Context()) // picks up the new clock
 			s.state.AddControlLog("advance_clock", "sim_clock", "SUCCESS", fmt.Sprintf("Simulated clock advanced by %s", req.Duration), "")
 
 		default:
@@ -1995,11 +2059,22 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
 }
 
-func (s *Server) handleStats(w http.ResponseWriter, _ *http.Request) {
+// writeState encodes the state under its lock but writes it after releasing it, so a slow
+// client cannot block updates.
+func (s *Server) writeState(w http.ResponseWriter) {
 	s.state.mu.RLock()
-	defer s.state.mu.RUnlock()
+	payload, err := json.Marshal(s.state)
+	s.state.mu.RUnlock()
+	if err != nil {
+		http.Error(w, "failed to encode state", http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(s.state)
+	_, _ = w.Write(payload)
+}
+
+func (s *Server) handleStats(w http.ResponseWriter, _ *http.Request) {
+	s.writeState(w)
 }
 
 func (s *Server) handleIncome(w http.ResponseWriter, _ *http.Request) {
@@ -2229,6 +2304,15 @@ func (s *Server) handleMerchantDetails(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"merchant": m})
 }
 
+// merchantParam reads the merchant filter. The dashboard sends merchant_id; merchant is the older name.
+func merchantParam(r *http.Request) string {
+	q := r.URL.Query()
+	if v := strings.TrimSpace(q.Get("merchant_id")); v != "" {
+		return v
+	}
+	return strings.TrimSpace(q.Get("merchant"))
+}
+
 func (s *Server) handleOrders(w http.ResponseWriter, r *http.Request) {
 	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
 	if page < 1 {
@@ -2241,7 +2325,7 @@ func (s *Server) handleOrders(w http.ResponseWriter, r *http.Request) {
 	offset := (page - 1) * limit
 	search := strings.TrimSpace(r.URL.Query().Get("search"))
 	statusFilter := strings.TrimSpace(r.URL.Query().Get("status"))
-	merchantFilter := strings.TrimSpace(r.URL.Query().Get("merchant"))
+	merchantFilter := merchantParam(r)
 
 	if s.lendingPool != nil {
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
@@ -2420,6 +2504,24 @@ func (s *Server) handleOrders(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// loanPostingPatterns returns LIKE patterns for the idempotency keys of all ledger postings
+// of a loan: the loan's own ("loan_<id>:...") and those of its installments ("inst_<id>:...").
+func (s *Server) loanPostingPatterns(ctx context.Context, loanID int64) []string {
+	patterns := []string{fmt.Sprintf(`loan\_%d:%%`, loanID)}
+	rows, err := s.lendingPool.Query(ctx, `SELECT id FROM installments WHERE loan_id = $1 ORDER BY seq`, loanID)
+	if err != nil {
+		return patterns
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err == nil {
+			patterns = append(patterns, fmt.Sprintf(`inst\_%d:%%`, id))
+		}
+	}
+	return patterns
+}
+
 func (s *Server) handleOrder(w http.ResponseWriter, r *http.Request) {
 	orderID := r.PathValue("order_id")
 
@@ -2495,23 +2597,26 @@ func (s *Server) handleOrder(w http.ResponseWriter, r *http.Request) {
 						FROM postings p
 						JOIN entries e ON e.posting_id = p.id
 						JOIN accounts a ON a.id = e.account_id
-						WHERE p.idempotency_key ILIKE 'loan_' || $1 || ':%'
-						   OR p.idempotency_key ILIKE '%' || $2 || '%'
-						ORDER BY p.id ASC
-					`, loanID, orderID)
+						WHERE p.idempotency_key LIKE ANY($1)
+						ORDER BY p.id ASC, e.id ASC
+					`, s.loanPostingPatterns(ctx, loanID))
 					if pErr == nil {
 						defer postRows.Close()
+						var postKeys []string // keeps posting order, which a map would lose
 						postMap := make(map[string][]string)
 						for postRows.Next() {
 							var key, desc, accType, ownerID string
 							var debit, credit int64
 							if err := postRows.Scan(&key, &desc, &accType, &ownerID, &debit, &credit); err == nil {
 								entryStr := fmt.Sprintf("%s (%s): Dr %d / Cr %d", accType, ownerID, debit, credit)
+								if _, seen := postMap[key]; !seen {
+									postKeys = append(postKeys, key)
+								}
 								postMap[key] = append(postMap[key], entryStr)
 							}
 						}
-						for k, entries := range postMap {
-							journey.Postings = append(journey.Postings, fmt.Sprintf("%s: [%s]", k, strings.Join(entries, "; ")))
+						for _, k := range postKeys {
+							journey.Postings = append(journey.Postings, fmt.Sprintf("%s: [%s]", k, strings.Join(postMap[k], "; ")))
 						}
 					}
 				}
@@ -2548,7 +2653,7 @@ func (s *Server) handleLoans(w http.ResponseWriter, r *http.Request) {
 	offset := (page - 1) * limit
 	search := strings.TrimSpace(r.URL.Query().Get("search"))
 	stateFilter := strings.TrimSpace(r.URL.Query().Get("state"))
-	merchantFilter := strings.TrimSpace(r.URL.Query().Get("merchant"))
+	merchantFilter := merchantParam(r)
 	customerFilter := strings.TrimSpace(r.URL.Query().Get("customer"))
 
 	type LoanItem struct {
@@ -2616,8 +2721,8 @@ func (s *Server) handleLoans(w http.ResponseWriter, r *http.Request) {
 			SELECT l.id, l.order_id, l.customer_id, l.merchant_id, l.principal, l.down_payment, l.mdr,
 			       l.tier, l.free_days, l.free_end_date, l.annual_rate_bps, l.tenor_months, l.state,
 			       l.disbursed_at, l.created_at,
-			       COALESCE((SELECT SUM(p.amount) FROM installments i JOIN payments p ON p.installment_id = i.id WHERE i.loan_id = l.id), 0) as paid_amount,
-			       COALESCE((SELECT SUM(r.principal_reduced) FROM returns r WHERE r.loan_id = l.id), 0) as ret_principal
+			       COALESCE((SELECT SUM(p.amount) FROM installments i JOIN payments p ON p.installment_id = i.id WHERE i.loan_id = l.id), 0)::bigint as paid_amount,
+			       (`+lending.OutstandingPrincipalSQL+`)::bigint as outstanding
 			FROM loans l
 			WHERE %s
 			ORDER BY l.id DESC
@@ -2635,16 +2740,9 @@ func (s *Server) handleLoans(w http.ResponseWriter, r *http.Request) {
 		var items []LoanItem
 		for rows.Next() {
 			var it LoanItem
-			var paidAmt, retPrincipal int64
 			if err := rows.Scan(&it.ID, &it.OrderID, &it.CustomerID, &it.MerchantID, &it.Principal, &it.DownPayment, &it.MDR,
 				&it.Tier, &it.FreeDays, &it.FreeEndDate, &it.AnnualRateBps, &it.TenorMonths, &it.State,
-				&it.DisbursedAt, &it.CreatedAt, &paidAmt, &retPrincipal); err == nil {
-				it.PaidAmount = paidAmt
-				bal := it.Principal - paidAmt - retPrincipal
-				if bal < 0 || it.State == "CLOSED" || it.State == "CANCELLED" {
-					bal = 0
-				}
-				it.OutstandingBalance = bal
+				&it.DisbursedAt, &it.CreatedAt, &it.PaidAmount, &it.OutstandingBalance); err == nil {
 				items = append(items, it)
 			}
 		}
@@ -2797,7 +2895,6 @@ func (s *Server) handleLoanDetails(w http.ResponseWriter, r *http.Request) {
 
 	// 4. Query returns
 	var returns []ReturnRow
-	var retReduced int64
 	rRows, rErr := s.lendingPool.Query(ctx, `
 		SELECT id, return_id, amount, principal_reduced, excess_refund, created_at
 		FROM returns
@@ -2810,7 +2907,6 @@ func (s *Server) handleLoanDetails(w http.ResponseWriter, r *http.Request) {
 			var rr ReturnRow
 			if err := rRows.Scan(&rr.ID, &rr.ReturnID, &rr.Amount, &rr.PrincipalReduced, &rr.ExcessRefund, &rr.CreatedAt); err == nil {
 				returns = append(returns, rr)
-				retReduced += rr.PrincipalReduced
 				timeline = append(timeline, fmt.Sprintf("[%s] Return processed %s: %d paise (principal reduced: %d, refund: %d)",
 					rr.CreatedAt.Format("15:04:05"), rr.ReturnID, rr.Amount, rr.PrincipalReduced, rr.ExcessRefund))
 			}
@@ -2829,10 +2925,9 @@ func (s *Server) handleLoanDetails(w http.ResponseWriter, r *http.Request) {
 			           'credit', e.credit
 			       )) FROM entries e JOIN accounts a ON a.id = e.account_id WHERE e.posting_id = p.id), '[]'::json)
 			FROM postings p
-			WHERE p.idempotency_key ILIKE 'loan_' || $1 || ':%'
-			   OR p.idempotency_key ILIKE '%' || $2 || '%'
+			WHERE p.idempotency_key LIKE ANY($1)
 			ORDER BY p.id ASC
-		`, loanID, orderID)
+		`, s.loanPostingPatterns(ctx, loanID))
 		if lpErr == nil {
 			defer lpRows.Close()
 			for lpRows.Next() {
@@ -2869,9 +2964,10 @@ func (s *Server) handleLoanDetails(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	bal := principal - totalPaid - retReduced
-	if bal < 0 || state == "CLOSED" || state == "CANCELLED" {
-		bal = 0
+	var bal int64
+	if err := s.lendingPool.QueryRow(ctx, `SELECT (`+lending.OutstandingPrincipalSQL+`)::bigint FROM loans l WHERE l.id = $1`, loanID).Scan(&bal); err != nil {
+		http.Error(w, "query error: "+err.Error(), http.StatusInternalServerError)
+		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -3111,30 +3207,32 @@ func (s *Server) handleCustomerDetails(w http.ResponseWriter, r *http.Request) {
 		_ = s.lendingPool.QueryRow(ctx, `SELECT outstanding_principal FROM customer_exposure WHERE customer_id = $1`, custID).Scan(&exposure)
 
 		lRows, lErr := s.lendingPool.Query(ctx, `
-			SELECT id, order_id, merchant_id, principal, state, tier, free_days, tenor_months, created_at
-			FROM loans
-			WHERE customer_id = $1
-			ORDER BY id DESC
+			SELECT l.id, l.order_id, l.merchant_id, l.principal, l.state, l.tier, l.free_days, l.tenor_months, l.created_at,
+			       (`+lending.OutstandingPrincipalSQL+`)::bigint
+			FROM loans l
+			WHERE l.customer_id = $1
+			ORDER BY l.id DESC
 		`, custID)
 		if lErr == nil {
 			defer lRows.Close()
 			for lRows.Next() {
 				var lid int64
 				var oid, mid, st string
-				var princ int64
+				var princ, outstanding int64
 				var tr, fd, tm int
 				var lca time.Time
-				if err := lRows.Scan(&lid, &oid, &mid, &princ, &st, &tr, &fd, &tm, &lca); err == nil {
+				if err := lRows.Scan(&lid, &oid, &mid, &princ, &st, &tr, &fd, &tm, &lca, &outstanding); err == nil {
 					loans = append(loans, map[string]any{
-						"id":           lid,
-						"order_id":     oid,
-						"merchant_id":  mid,
-						"principal":    princ,
-						"state":        st,
-						"tier":         tr,
-						"free_days":    fd,
-						"tenor_months": tm,
-						"created_at":   lca,
+						"id":                  lid,
+						"order_id":            oid,
+						"merchant_id":         mid,
+						"principal":           princ,
+						"state":               st,
+						"tier":                tr,
+						"free_days":           fd,
+						"tenor_months":        tm,
+						"created_at":          lca,
+						"outstanding_balance": outstanding,
 					})
 				}
 			}
@@ -3202,6 +3300,9 @@ func (s *Server) handleRepayments(w http.ResponseWriter, r *http.Request) {
 				whereClauses = append(whereClauses, fmt.Sprintf("(i.loan_id = $%d OR p.installment_id = $%d OR p.id = $%d)", argIdx, argIdx, argIdx))
 				args = append(args, idNum)
 				argIdx++
+			} else {
+				// Repayments can only be searched by ID, so other text matches nothing.
+				whereClauses = append(whereClauses, "FALSE")
 			}
 		}
 		whereSQL := strings.Join(whereClauses, " AND ")
@@ -3662,10 +3763,7 @@ func (s *Server) handleManualRefresh(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	_ = s.RefreshFromDB(ctx)
 
-	s.state.mu.RLock()
-	defer s.state.mu.RUnlock()
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(s.state)
+	s.writeState(w)
 }
 
 func (s *Server) handleAuthVerify(w http.ResponseWriter, r *http.Request) {
@@ -3747,6 +3845,11 @@ func (s *Server) handleStartLoadTestJob(w http.ResponseWriter, r *http.Request) 
 		req.Scenario = "constant"
 	}
 
+	if req.Scenario != "constant" && req.Scenario != "increasing" {
+		http.Error(w, "scenario must be constant or increasing", http.StatusBadRequest)
+		return
+	}
+
 	job, err := s.jobMgr.StartLoadTest(req.Shops, req.DurationSec, req.Rate, req.Seed, req.Scenario)
 	if err != nil {
 		w.Header().Set("Content-Type", "application/json")
@@ -3824,7 +3927,7 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	cleanPath := filepath.Join(s.staticDir, filepath.Clean(path))
 
 	// Security: prevent directory traversal
-	if !strings.HasPrefix(cleanPath, s.staticDir) {
+	if !strings.HasPrefix(cleanPath, filepath.Clean(s.staticDir)+string(filepath.Separator)) {
 		http.NotFound(w, r)
 		return
 	}
@@ -4095,6 +4198,7 @@ func main() {
 		slog.Info("ops-api dashboard server listening", "addr", httpServer.Addr)
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			slog.Error("ops-api server error", "error", err)
+			cancel()
 		}
 	}()
 

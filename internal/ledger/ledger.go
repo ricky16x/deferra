@@ -312,6 +312,9 @@ func (s *PGStore) GetPostingByKey(ctx context.Context, key string) (*Posting, er
 		e.Credit = money.Money(creditPaise)
 		entries = append(entries, e)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("ledger: read entries error: %w", err)
+	}
 
 	p.Entries = entries
 	return &p, nil

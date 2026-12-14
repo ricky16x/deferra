@@ -7,13 +7,16 @@ import (
 	"testing"
 	"time"
 
+	ledgerpkg "github.com/ricky16x/deferra/internal/ledger"
 	"github.com/ricky16x/deferra/internal/lending"
 	"github.com/ricky16x/deferra/internal/money"
 	"github.com/ricky16x/deferra/internal/simclock"
 )
 
+// recordingLedgerClient is idempotent on the posting key, like the real ledger.
 type recordingLedgerClient struct {
-	returnCalls []returnCall
+	returnCalls    []returnCall
+	failNextReturn bool
 }
 
 type returnCall struct {
@@ -51,6 +54,15 @@ func (r *recordingLedgerClient) PostWriteOff(ctx context.Context, key, customerI
 }
 
 func (r *recordingLedgerClient) PostReturn(ctx context.Context, key, customerID, merchantID string, principalReduced, excessRefund, clawback, mdrReversal money.Money) error {
+	if r.failNextReturn {
+		r.failNextReturn = false
+		return errors.New("ledger unavailable")
+	}
+	for _, c := range r.returnCalls {
+		if c.key == key {
+			return nil
+		}
+	}
 	r.returnCalls = append(r.returnCalls, returnCall{
 		key:              key,
 		customerID:       customerID,
@@ -548,5 +560,93 @@ func TestReturnValidationAndCap(t *testing.T) {
 	})
 	if !errors.Is(err, lending.ErrInvalidReturn) {
 		t.Errorf("expected ErrInvalidReturn for PENDING_FUNDING loan, got %v", err)
+	}
+}
+
+// TestReturnRetryAfterLedgerFailure verifies that retrying a return whose ledger posting failed
+// posts it, without reducing principal or exposure a second time.
+func TestReturnRetryAfterLedgerFailure(t *testing.T) {
+	svc, store, ledger, _ := setupReturnService(t)
+	ctx := context.Background()
+	loan := createTestLoan(t, store, lending.StateActiveInterestFree, money.FromPaise(1000000))
+	req := lending.ProcessReturnRequest{ReturnID: "ret_retry_1", Amount: money.FromPaise(300000)}
+
+	ledger.failNextReturn = true
+	if _, err := svc.ProcessReturn(ctx, loan.ID, req); err == nil {
+		t.Fatal("expected the ledger failure to be reported")
+	}
+	if len(ledger.returnCalls) != 0 {
+		t.Fatalf("nothing should be posted yet, got %d", len(ledger.returnCalls))
+	}
+
+	if _, err := svc.ProcessReturn(ctx, loan.ID, req); err != nil {
+		t.Fatalf("retry failed: %v", err)
+	}
+	if len(ledger.returnCalls) != 1 || ledger.returnCalls[0].principalReduced != 300000 || ledger.returnCalls[0].mdrReversal != 12000 {
+		t.Errorf("unexpected postings after retry: %+v", ledger.returnCalls)
+	}
+	if exp, _ := store.GetCustomerExposure(ctx, "cust_return_1"); exp != 700000 {
+		t.Errorf("exposure reduced more than once: got %d", exp)
+	}
+}
+
+// TestRepeatedReturnsAfterConversion verifies that catch-up interest survives several returns and
+// that the loan principal keeps matching the installments, including after a full return.
+func TestRepeatedReturnsAfterConversion(t *testing.T) {
+	svc, store, _, _ := setupReturnService(t)
+	ctx := context.Background()
+	principal := money.FromPaise(1200000)
+	loan := createTestLoan(t, store, lending.StateActiveEMI, principal)
+	catchUp := lending.ComputeCatchUpInterest(principal, loan.AnnualRateBps, loan.FreeDays)
+	sched, err := money.GenerateSchedule(principal, loan.AnnualRateBps, loan.TenorMonths, loan.FreeEndDate, catchUp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var insts []lending.Installment
+	for _, s := range sched.Installments {
+		insts = append(insts, lending.Installment{
+			LoanID: loan.ID, Seq: s.Seq, DueDate: s.DueDate, PrincipalDue: s.PrincipalDue,
+			InterestDue: s.InterestDue + s.CatchUpInterest, Status: lending.InstallmentScheduled,
+		})
+	}
+	_ = store.CreateInstallments(ctx, insts)
+
+	outstanding := principal
+	for i, amount := range []money.Money{300000, 400000, 500000} {
+		resp, err := svc.ProcessReturn(ctx, loan.ID, lending.ProcessReturnRequest{ReturnID: fmt.Sprintf("ret_multi_%d", i), Amount: amount})
+		if err != nil {
+			t.Fatalf("return %d: %v", i, err)
+		}
+		outstanding -= amount
+		if resp.NewPrincipal != outstanding {
+			t.Errorf("return %d: outstanding %d, want %d", i, resp.NewPrincipal, outstanding)
+		}
+		got, _ := store.GetInstallmentsByLoan(ctx, loan.ID)
+		var sum money.Money
+		for _, in := range got {
+			sum += in.PrincipalDue
+		}
+		stored, _ := store.GetLoan(ctx, loan.ID)
+		if stored.Principal != sum {
+			t.Errorf("return %d: loan principal %d != installment principal %d", i, stored.Principal, sum)
+		}
+		if outstanding > 0 {
+			monthly, _ := money.RoundDiv(int64(outstanding)*int64(loan.AnnualRateBps), money.MonthlyBpsDivisor)
+			if got[0].InterestDue != catchUp+money.Money(monthly) {
+				t.Errorf("return %d: first EMI interest %d, want catch-up %d + monthly %d", i, got[0].InterestDue, catchUp, monthly)
+			}
+		} else if stored.State != lending.StateClosed {
+			t.Errorf("expected CLOSED after full return, got %s", stored.State)
+		}
+	}
+}
+
+// TestTinyReturnPostsToLedger verifies that a return whose MDR share rounds to zero is accepted by the ledger.
+func TestTinyReturnPostsToLedger(t *testing.T) {
+	ctx := context.Background()
+	store := ledgerpkg.NewMemStore()
+	client := lending.NewDirectLedgerClient(store)
+	if err := client.PostReturn(ctx, "loan_1:return_tiny", "cust_1", "merch_1", 5, 0, 5, 0); err != nil {
+		t.Fatalf("tiny return rejected: %v", err)
 	}
 }

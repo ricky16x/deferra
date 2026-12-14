@@ -106,7 +106,7 @@ func NewPGIdentityStore(pool *pgxpool.Pool) *PGIdentityStore {
 
 func (s *PGIdentityStore) GetCustomerByPANHash(ctx context.Context, panHash string) (*Customer, error) {
 	row := s.pool.QueryRow(ctx, `
-		SELECT id, mobile, pan_hash, monthly_income, employment_type, date_of_birth, created_at
+		SELECT id, mobile, pan_hash, monthly_income, employment_type, date_of_birth::text, created_at
 		FROM customers
 		WHERE pan_hash = $1
 	`, panHash)
@@ -246,6 +246,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /v1/applications", s.handleApplication)
 	mux.HandleFunc("POST /v1/offers/{offer_id}/accept", s.handleAcceptOfferProxy)
 	mux.HandleFunc("POST /v1/loans/{loan_id}/returns", s.handleReturnProxy)
+	mux.HandleFunc("POST /v1/loans/{loan_id}/repayments", s.handleRepaymentProxy)
 	return mux
 }
 
@@ -360,6 +361,35 @@ func (s *Server) authenticateMerchant(w http.ResponseWriter, r *http.Request) (s
 	return merchantID, bodyBytes, true
 }
 
+// recordRejectedOrder stores a declined order in loan-service. Failures are only logged:
+// the decline itself does not depend on it.
+func (s *Server) recordRejectedOrder(ctx context.Context, orderID, merchantID, customerID string, amount money.Money) {
+	if s.loanURL == "" {
+		return
+	}
+	body, _ := json.Marshal(lending.Order{
+		OrderID:    orderID,
+		MerchantID: merchantID,
+		CustomerID: customerID,
+		Amount:     amount,
+		Status:     lending.OrderStatusRejected,
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.loanURL+"/v1/orders", bytes.NewReader(body))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		slog.Warn("failed to record rejected order", "order_id", orderID, "error", err)
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		slog.Warn("loan-service refused rejected order", "order_id", orderID, "status", resp.StatusCode)
+	}
+}
+
 func (s *Server) handleApplication(w http.ResponseWriter, r *http.Request) {
 	// 1. Authenticate merchant and verify HMAC signature
 	merchantID, bodyBytes, ok := s.authenticateMerchant(w, r)
@@ -422,16 +452,7 @@ func (s *Server) handleApplication(w http.ResponseWriter, r *http.Request) {
 	// Validate PAN format
 	appReq.PAN = strings.ToUpper(strings.TrimSpace(appReq.PAN))
 	if !panRegex.MatchString(appReq.PAN) {
-		if s.loanURL != "" {
-			orderBody, _ := json.Marshal(lending.Order{
-				OrderID:    appReq.OrderID,
-				MerchantID: merchantID,
-				CustomerID: "unknown",
-				Amount:     appReq.Amount,
-				Status:     lending.OrderStatusRejected,
-			})
-			_, _ = s.httpClient.Post(s.loanURL+"/v1/orders", "application/json", bytes.NewReader(orderBody))
-		}
+		s.recordRejectedOrder(r.Context(), appReq.OrderID, merchantID, "unknown", appReq.Amount)
 		declined := DeclinedResponse{
 			Status:      scorecard.OutcomeDeclined,
 			OrderID:     appReq.OrderID,
@@ -443,16 +464,7 @@ func (s *Server) handleApplication(w http.ResponseWriter, r *http.Request) {
 
 	// Validate Consent
 	if !appReq.Consent.Given || strings.TrimSpace(appReq.Consent.Purpose) == "" {
-		if s.loanURL != "" {
-			orderBody, _ := json.Marshal(lending.Order{
-				OrderID:    appReq.OrderID,
-				MerchantID: merchantID,
-				CustomerID: "unknown",
-				Amount:     appReq.Amount,
-				Status:     lending.OrderStatusRejected,
-			})
-			_, _ = s.httpClient.Post(s.loanURL+"/v1/orders", "application/json", bytes.NewReader(orderBody))
-		}
+		s.recordRejectedOrder(r.Context(), appReq.OrderID, merchantID, "unknown", appReq.Amount)
 		declined := DeclinedResponse{
 			Status:      scorecard.OutcomeDeclined,
 			OrderID:     appReq.OrderID,
@@ -474,7 +486,6 @@ func (s *Server) handleApplication(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	isNewCustomer := false
 	if customer == nil {
 		// Unknown customer: requires income block per Spec Section 6.1
 		if appReq.Income == nil || appReq.Income.MonthlyIncome <= 0 {
@@ -496,13 +507,16 @@ func (s *Server) handleApplication(w http.ResponseWriter, r *http.Request) {
 			EmploymentType: appReq.Income.EmploymentType,
 			CreatedAt:      now,
 		}
+		// Keep the date of birth: without it later applications would skip the age check.
+		if _, err := time.Parse("2006-01-02", appReq.Income.DateOfBirth); err == nil {
+			newCust.DateOfBirth = &appReq.Income.DateOfBirth
+		}
 		if err := s.identityStore.CreateCustomer(r.Context(), newCust); err != nil {
 			slog.Error("failed to create customer", "error", err)
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to record customer identity"})
 			return
 		}
 		customer = &newCust
-		isNewCustomer = true
 	}
 
 	// Record consent in identity_db
@@ -531,7 +545,11 @@ func (s *Server) handleApplication(w http.ResponseWriter, r *http.Request) {
 			switch bResp.StatusCode {
 			case http.StatusOK:
 				var rep bureau.BureauReport
-				if err := json.NewDecoder(bResp.Body).Decode(&rep); err == nil {
+				if err := json.NewDecoder(bResp.Body).Decode(&rep); err != nil {
+					// Never approve blind: an unreadable report is not a thin file.
+					slog.Warn("bureau report unreadable", "error", err)
+					bureauUnavailable = true
+				} else {
 					bureauReport = &rep
 					// Cache in Redis for up to 24h
 					repBytes, _ := json.Marshal(rep)
@@ -546,8 +564,9 @@ func (s *Server) handleApplication(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 6. Pull customer exposure from loan-service (fail-closed)
-	currentExposure := money.Money(0)
+	// 6. Pull customer exposure and loan history from loan-service (fail-closed).
+	// A customer is new until they take their first loan, however often they applied before.
+	history := scorecard.CustomerHistory{IsNewCustomer: true}
 	if s.loanURL != "" {
 		expURL := fmt.Sprintf("%s/v1/exposure/%s", s.loanURL, url.PathEscape(customer.ID))
 		eResp, err := s.httpClient.Get(expURL)
@@ -563,14 +582,18 @@ func (s *Server) handleApplication(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var expData struct {
-			Exposure money.Money `json:"exposure"`
+			Exposure   money.Money               `json:"exposure"`
+			LoansCount int                       `json:"loans_count"`
+			History    scorecard.CustomerHistory `json:"history"`
 		}
 		if err := json.NewDecoder(eResp.Body).Decode(&expData); err != nil {
 			slog.Error("exposure decode failed", "error", err, "customer_id", customer.ID)
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "invalid exposure response"})
 			return
 		}
-		currentExposure = expData.Exposure
+		history = expData.History
+		history.IsNewCustomer = expData.LoansCount == 0
+		history.CurrentExposure = expData.Exposure
 	}
 
 	// 7. Track velocity counters via Redis
@@ -580,14 +603,10 @@ func (s *Server) handleApplication(w http.ResponseWriter, r *http.Request) {
 	mobCount, _ := s.redisClient.IncrVelocity(r.Context(), mobVelKey, 1*time.Hour)
 
 	// 8. Assemble EvaluationInput and call decision-engine
-	var incomeBlock *scorecard.IncomeBlock
-	if isNewCustomer && appReq.Income != nil {
-		incomeBlock = appReq.Income
-	} else {
-		incomeBlock = &scorecard.IncomeBlock{
-			MonthlyIncome:  money.Money(customer.MonthlyIncome),
-			EmploymentType: customer.EmploymentType,
-		}
+	// The stored income counts: a known customer cannot raise their limit by declaring more.
+	incomeBlock := &scorecard.IncomeBlock{
+		MonthlyIncome:  money.Money(customer.MonthlyIncome),
+		EmploymentType: customer.EmploymentType,
 	}
 
 	dob := now.AddDate(-28, 0, 0)
@@ -621,11 +640,8 @@ func (s *Server) handleApplication(w http.ResponseWriter, r *http.Request) {
 		Income:            incomeBlock,
 		BureauReport:      bureauReport,
 		BureauUnavailable: bureauUnavailable,
-		History: scorecard.CustomerHistory{
-			IsNewCustomer:   isNewCustomer,
-			CurrentExposure: currentExposure,
-		},
-		Signals: merchantSignals,
+		History:           history,
+		Signals:           merchantSignals,
 		Velocity: scorecard.VelocityCounters{
 			ApplicationsPAN24h:   int(panCount),
 			ApplicationsMobile1h: int(mobCount),
@@ -655,7 +671,7 @@ func (s *Server) handleApplication(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var decResult struct {
-		DecisionID     int64                `json:"decision_id"`
+		DecisionID     int64                `json:"id"`
 		Outcome        string               `json:"outcome"`
 		KnockoutReason string               `json:"knockout_reason"`
 		FinalScore     float64              `json:"final_score"`
@@ -770,16 +786,7 @@ func (s *Server) handleApplication(w http.ResponseWriter, r *http.Request) {
 
 	default: // Declined
 		// Record rejected order in loan-service
-		if s.loanURL != "" {
-			orderBody, _ := json.Marshal(lending.Order{
-				OrderID:    appReq.OrderID,
-				MerchantID: merchantID,
-				CustomerID: customer.ID,
-				Amount:     appReq.Amount,
-				Status:     lending.OrderStatusRejected,
-			})
-			_, _ = s.httpClient.Post(s.loanURL+"/v1/orders", "application/json", bytes.NewReader(orderBody))
-		}
+		s.recordRejectedOrder(r.Context(), appReq.OrderID, merchantID, customer.ID, appReq.Amount)
 
 		reasons := decResult.TopReasons
 		if len(reasons) == 0 && decResult.KnockoutReason != "" {
@@ -880,6 +887,16 @@ func (s *Server) handleAcceptOfferProxy(w http.ResponseWriter, r *http.Request) 
 
 // handleReturnProxy proxies goods returns to loan-service per Spec Section 2.7
 func (s *Server) handleReturnProxy(w http.ResponseWriter, r *http.Request) {
+	s.proxyLoanAction(w, r, "returns")
+}
+
+// handleRepaymentProxy proxies early repayments to loan-service
+func (s *Server) handleRepaymentProxy(w http.ResponseWriter, r *http.Request) {
+	s.proxyLoanAction(w, r, "repayments")
+}
+
+// proxyLoanAction authenticates the merchant, checks that the loan is theirs and forwards the request.
+func (s *Server) proxyLoanAction(w http.ResponseWriter, r *http.Request, action string) {
 	merchantID, bodyBytes, ok := s.authenticateMerchant(w, r)
 	if !ok {
 		return
@@ -906,8 +923,8 @@ func (s *Server) handleReturnProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	returnURL := fmt.Sprintf("%s/v1/loans/%s/returns", s.loanURL, url.PathEscape(loanID))
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, returnURL, bytes.NewReader(bodyBytes))
+	actionURL := fmt.Sprintf("%s/v1/loans/%s/%s", s.loanURL, url.PathEscape(loanID), action)
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, actionURL, bytes.NewReader(bodyBytes))
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return

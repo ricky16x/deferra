@@ -42,6 +42,7 @@ case "${1:-}" in
             exit 1
         fi
 
+        failed=0
         for db in "${DATABASES[@]}"; do
             file="${SNAPSHOT_DIR}/${db}.sql"
             if [ ! -f "${file}" ]; then
@@ -50,12 +51,21 @@ case "${1:-}" in
             fi
             echo "Restoring ${db} from ${file}..."
             if has_docker; then
-                docker compose exec -T postgres psql -U "${PGUSER}" -d "${db}" -f - < "${file}" >/dev/null 2>&1 || true
+                restore_cmd=(docker compose exec -T postgres psql -U "${PGUSER}" -d "${db}")
             else
-                psql -h "${PGHOST}" -p "${PGPORT}" -U "${PGUSER}" -d "${db}" -f "${file}" >/dev/null 2>&1 || true
+                restore_cmd=(psql -h "${PGHOST}" -p "${PGPORT}" -U "${PGUSER}" -d "${db}")
             fi
-            echo "  ${db} restored."
+            # All or nothing per database: a half-applied dump is worse than the old data
+            if "${restore_cmd[@]}" -q --single-transaction -v ON_ERROR_STOP=1 -f - < "${file}" >/dev/null; then
+                echo "  ${db} restored."
+            else
+                echo "  ERROR: restoring ${db} failed, its data was left unchanged." >&2
+                failed=1
+            fi
         done
+        if [ "${failed}" -ne 0 ]; then
+            exit 1
+        fi
         echo "Restore completed successfully."
         ;;
 

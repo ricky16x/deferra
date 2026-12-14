@@ -154,7 +154,7 @@ func RoundDivBig(num, denom *big.Int) *big.Int {
 	} else {
 		n.Sub(n, half)
 	}
-	return n.Div(n, d)
+	return n.Quo(n, d) // truncating, like RoundDiv; Div would floor negative results
 }
 
 // ComputeMDR computes the merchant discount rate deduction and net merchant payout.
@@ -370,6 +370,16 @@ type Schedule struct {
 	TotalPayable    Money         `json:"total_payable"`
 }
 
+// addMonths adds n calendar months, clamping to the last day of the target month.
+// time.AddDate would turn Jan 31 + 1 month into Mar 3, skipping February's EMI.
+func addMonths(t time.Time, n int) time.Time {
+	d := t.AddDate(0, n, 0)
+	if d.Day() != t.Day() {
+		d = d.AddDate(0, 0, -d.Day())
+	}
+	return d
+}
+
 // GenerateSchedule creates a complete installment schedule for a loan.
 // Spec Section 2.4:
 // - Reducing balance, monthly rate i = annual_bps / 12 / 10000
@@ -403,7 +413,7 @@ func GenerateSchedule(principal Money, annualRate RateBps, tenorMonths int, star
 	var totalInterestPaid Money
 
 	for m := 1; m <= tenorMonths; m++ {
-		dueDate := startDate.AddDate(0, m, 0)
+		dueDate := addMonths(startDate, m)
 		var principalPart Money
 		var interestPart Money
 		var cuPart Money

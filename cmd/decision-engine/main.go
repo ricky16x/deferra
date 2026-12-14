@@ -14,6 +14,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/ricky16x/deferra/internal/kafkax"
 	"github.com/ricky16x/deferra/internal/money"
 	"github.com/ricky16x/deferra/internal/pgxx"
 	"github.com/ricky16x/deferra/internal/pricing"
@@ -152,8 +153,18 @@ func (s *Server) handleEvaluateDecision(w http.ResponseWriter, r *http.Request) 
 	if evalResult.Outcome == scorecard.OutcomeApproved {
 		pricingRes, pErr := pricing.CalculatePricing(evalResult.FinalScore, input, cfg)
 		if pErr != nil || pricingRes.Status != scorecard.OutcomeApproved {
+			// Replace the approval reasons: they do not explain a decline.
 			resp.Outcome = scorecard.OutcomeDeclined
-			resp.TopReasons = append(resp.TopReasons, scorecard.ReasonScoreBelowThreshold)
+			resp.CappedByAffordability = pricingRes.CappedByAfford
+			resp.CappedByExposure = pricingRes.CappedByExposure
+			switch {
+			case pricingRes.CappedByExposure && !pricingRes.CappedByAfford:
+				resp.TopReasons = []string{scorecard.KnockoutExposureCapExceeded}
+			case pricingRes.CappedByAfford:
+				resp.TopReasons = []string{scorecard.ReasonAffordabilityExceeded}
+			default:
+				resp.TopReasons = []string{scorecard.ReasonScoreBelowThreshold}
+			}
 		} else {
 			resp.Tier = pricingRes.Tier
 			resp.FreeDays = pricingRes.InterestFreeDays
@@ -180,7 +191,7 @@ func (s *Server) handleEvaluateDecision(w http.ResponseWriter, r *http.Request) 
 	}
 	defer tx.Rollback(ctx)
 
-	inputJSON, _ := json.Marshal(input)
+	inputJSON, _ := json.Marshal(input.Redacted())
 	tenorsJSON, _ := json.Marshal(resp.AllowedTenors)
 	reasonsJSON, _ := json.Marshal(resp.TopReasons)
 
@@ -196,6 +207,7 @@ func (s *Server) handleEvaluateDecision(w http.ResponseWriter, r *http.Request) 
 			$5, $6, $7, $8,
 			$9, $10, $11, $12, $13, $14
 		)
+		ON CONFLICT (order_id) DO NOTHING
 		RETURNING id, created_at
 	`,
 		resp.OrderID, resp.CustomerID, resp.ConfigVersion, inputJSON,
@@ -203,6 +215,18 @@ func (s *Server) handleEvaluateDecision(w http.ResponseWriter, r *http.Request) 
 		resp.Tier, resp.FreeDays, int(resp.AnnualRateBps), tenorsJSON, reasonsJSON, "run",
 	).Scan(&decisionID, &createdAt)
 
+	if errors.Is(err, pgx.ErrNoRows) {
+		// A concurrent request decided this order first: return its decision.
+		_ = tx.Rollback(ctx)
+		winner, getErr := s.getDecisionByOrderID(ctx, input.OrderID)
+		if getErr != nil {
+			slog.Error("failed to load concurrent decision", "error", getErr)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load decision"})
+			return
+		}
+		writeJSON(w, http.StatusOK, winner)
+		return
+	}
 	if err != nil {
 		slog.Error("failed to insert decision", "error", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to persist decision: " + err.Error()})
@@ -233,7 +257,7 @@ func (s *Server) handleEvaluateDecision(w http.ResponseWriter, r *http.Request) 
 		"order_id":        resp.OrderID,
 		"customer_id":     resp.CustomerID,
 		"outcome":         resp.Outcome,
-		"score":           resp.FinalScore,
+		"score":           resp.FinalScoreScaled,
 		"tier":            resp.Tier,
 		"financed_amount": resp.FinancedAmount,
 		"down_payment":    resp.DownPayment,
@@ -243,7 +267,7 @@ func (s *Server) handleEvaluateDecision(w http.ResponseWriter, r *http.Request) 
 	_, err = tx.Exec(ctx, `
 		INSERT INTO outbox (topic, event_key, payload)
 		VALUES ($1, $2, $3)
-	`, "decision.evaluated", resp.OrderID, outboxPayload)
+	`, kafkax.TopicDecisionAudit, resp.OrderID, outboxPayload)
 	if err != nil {
 		slog.Error("failed to insert decision outbox event", "error", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to record outbox event"})
@@ -290,6 +314,12 @@ func (s *Server) getDecisionByOrderID(ctx context.Context, orderID string) (*Dec
 	_ = json.Unmarshal(tenorsJSON, &resp.AllowedTenors)
 	_ = json.Unmarshal(reasonsJSON, &resp.TopReasons)
 
+	// Offers are not stored, but follow from the stored terms.
+	if resp.Outcome == scorecard.OutcomeApproved {
+		freeEnd := resp.CreatedAt.AddDate(0, 0, resp.FreeDays)
+		resp.Offers = pricing.BuildOffers(resp.FinancedAmount, resp.AnnualRateBps, resp.FreeDays, resp.AllowedTenors, freeEnd)
+	}
+
 	// Fetch rule results
 	rows, err := s.pool.Query(ctx, `
 		SELECT rule_id, rating, weight, evidence, reason
@@ -304,7 +334,7 @@ func (s *Server) getDecisionByOrderID(ctx context.Context, orderID string) (*Dec
 			var evidenceBps int
 			if err := rows.Scan(&rr.RuleID, &rr.Rating, &rr.Weight, &evidenceBps, &rr.Reason); err == nil {
 				rr.Evidence = float64(evidenceBps) / 10000.0
-				rr.Applicable = true
+				rr.Applicable = evidenceBps > 0
 				resp.RuleResults = append(resp.RuleResults, rr)
 			}
 		}

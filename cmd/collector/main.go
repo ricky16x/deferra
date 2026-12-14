@@ -29,6 +29,9 @@ type ClockResponse struct {
 	LagSeconds float64   `json:"lag_seconds"`
 }
 
+// advanceTimeout bounds one fast-forward request.
+const advanceTimeout = 5 * time.Minute
+
 func parseDuration(s string) (time.Duration, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
@@ -90,6 +93,10 @@ func main() {
 	store := lending.NewPGStore(pool)
 	ledgerClient := lending.NewHTTPLedgerClient(ledgerURL)
 	collector := lending.NewCollector(store, ledgerClient, clock)
+	if os.Getenv("DEBIT_FAILURES") != "off" {
+		collector.SetFailDebitFunc(lending.SimulateDebitFailures)
+		slog.Info("simulating debit failures (set DEBIT_FAILURES=off to disable)")
+	}
 
 	// Initialize clock settings if provided via CLI flags or env vars
 	if *clockStartFlag != "" {
@@ -201,8 +208,14 @@ func main() {
 			return
 		}
 
+		// A long jump sweeps many days. Finish it even if the caller gives up: stopping halfway
+		// would leave items processed ahead of the clock. Lift the server's write timeout too.
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(advanceTimeout))
+		ffCtx, ffCancel := context.WithTimeout(context.WithoutCancel(r.Context()), advanceTimeout)
+		defer ffCancel()
+
 		targetTime := info.CurrentSim.Add(d)
-		if err := collector.FastForward(r.Context(), targetTime); err != nil {
+		if err := collector.FastForward(ffCtx, targetTime); err != nil {
 			http.Error(w, "fast-forward failed: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
@@ -291,7 +304,7 @@ func main() {
 					continue
 				}
 
-				if err := collector.Step(ctx, info.CurrentSim); err != nil {
+				if err := collector.CatchUp(ctx, info.CurrentSim); err != nil {
 					slog.Warn("collector step error", "error", err)
 				}
 

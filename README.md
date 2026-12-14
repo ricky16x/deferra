@@ -40,6 +40,7 @@ ops-api: Kafka events + /metrics ──WebSocket──▶ ops dashboard
 - **Idempotency:** every money-moving call is idempotent via Postgres unique constraints. Redis is a fast path only.
 - **Funding saga:** ledger posting + loan activation in a crash-safe pattern with reconciliation.
 - **Deterministic decisions:** the scorecard is a pure function of its inputs. Same inputs + same config version = same decision.
+- **Simulated debits:** some bank debits fail on purpose so loans convert, go late and default. Set `DEBIT_FAILURES=off` to make every debit succeed.
 
 ### Money
 

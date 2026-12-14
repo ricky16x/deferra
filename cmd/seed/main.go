@@ -241,6 +241,8 @@ func GenerateReturningLoans(seed int64, count int, profiles []CustomerProfile, m
 	}
 
 	bundles := make([]SeededLoanBundle, count)
+	exposureCap := scorecard.DefaultConfigV1().ExposureCapReturning
+	openPrincipal := make(map[string]money.Money)
 
 	states := []string{
 		lending.StateActiveInterestFree,
@@ -273,6 +275,14 @@ func GenerateReturningLoans(seed int64, count int, profiles []CustomerProfile, m
 		// Principal between Rs 5,000 and Rs 40,000
 		principalPaise := int64((5000 + rng.Intn(35000)) * 100)
 		principal := money.FromPaise(principalPaise)
+		// With more loans than people a customer gets several: keep the open ones within the cap
+		if state != lending.StateClosed {
+			if openPrincipal[custID]+principal > exposureCap {
+				state = lending.StateClosed
+			} else {
+				openPrincipal[custID] += principal
+			}
+		}
 		freeDays := 35 + rng.Intn(21) // 35 to 55 days
 		annualRateBps := money.RateBps(2400 + rng.Intn(2400))
 		tenor := 3
@@ -567,6 +577,9 @@ func ResetRunData(ctx context.Context, cfg DatabaseConfig) error {
 				"DELETE FROM offers WHERE source = 'run'",
 				"DELETE FROM orders WHERE source = 'run'",
 				"DELETE FROM customer_exposure WHERE source = 'run'",
+				// Run loans of seeded customers are gone: bring their exposure back in line.
+				`UPDATE customer_exposure e SET outstanding_principal = (
+					SELECT COALESCE(SUM(` + lending.OutstandingPrincipalSQL + `), 0) FROM loans l WHERE l.customer_id = e.customer_id)`,
 			},
 		},
 		{
@@ -746,6 +759,12 @@ func SeedDatabases(ctx context.Context, cfg DatabaseConfig, individuals []bureau
 		`, m.ID, m.Name, m.Category, m.Rating, m.Secret, m.ReturnRate)
 	}
 
+	// A customer can have several seeded loans: their exposure is the sum.
+	exposure := make(map[string]money.Money)
+	for _, b := range bundles {
+		exposure[b.Loan.CustomerID] += b.Exposure
+	}
+
 	for _, b := range bundles {
 		if _, err := lendTx.Exec(ctx, `
 			INSERT INTO orders (order_id, merchant_id, customer_id, amount, status, source, created_at)
@@ -779,7 +798,7 @@ func SeedDatabases(ctx context.Context, cfg DatabaseConfig, individuals []bureau
 			INSERT INTO customer_exposure (customer_id, outstanding_principal, source)
 			VALUES ($1, $2, 'seed')
 			ON CONFLICT (customer_id) DO UPDATE SET outstanding_principal = EXCLUDED.outstanding_principal
-		`, b.Loan.CustomerID, b.Exposure.Paise()); err != nil {
+		`, b.Loan.CustomerID, exposure[b.Loan.CustomerID].Paise()); err != nil {
 			return fmt.Errorf("insert exposure %s: %w", b.Loan.CustomerID, err)
 		}
 

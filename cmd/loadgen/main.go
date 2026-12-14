@@ -18,6 +18,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -76,6 +77,20 @@ type LoadgenConfig struct {
 	DataDir         string
 	TranscriptDir   string
 	ControlAddr     string
+	Scenario        string // ScenarioConstant (default) or ScenarioIncreasing
+}
+
+const (
+	ScenarioConstant   = "constant"   // the target rate throughout
+	ScenarioIncreasing = "increasing" // grows linearly from 10% to 100% of the target rate
+)
+
+// loadFactor returns the share of the target rate to send after the given share of the run.
+func loadFactor(scenario string, progress float64) float64 {
+	if scenario != ScenarioIncreasing {
+		return 1
+	}
+	return min(1, 0.1+0.9*max(0, progress))
 }
 
 // Metrics tracks real throughput, latency, and error counts.
@@ -175,6 +190,13 @@ func loadOrGenerateProfiles(dataDir string, count int, seed int64) []CustomerPro
 	return profiles
 }
 
+// merchantSecret derives the same signing secret that cmd/seed stores for the merchant.
+func merchantSecret(seed int64, merchantID string) string {
+	mac := hmac.New(sha256.New, fmt.Appendf(nil, "secret_seed_%d", seed))
+	mac.Write([]byte(merchantID))
+	return hex.EncodeToString(mac.Sum(nil))[:32]
+}
+
 func loadOrGenerateShops(dataDir string, count int, seed int64) []ShopSim {
 	shopFile := filepath.Join(dataDir, "shop_behavior.jsonl")
 	var shops []ShopSim
@@ -195,9 +217,7 @@ func loadOrGenerateShops(dataDir string, count int, seed int64) []ShopSim {
 
 	for i := 0; i < count; i++ {
 		mID := fmt.Sprintf("merch_%04d", i+1)
-		mac := hmac.New(sha256.New, fmt.Appendf(nil, "secret_seed_%d", seed))
-		mac.Write([]byte(mID))
-		secret := hex.EncodeToString(mac.Sum(nil))[:32]
+		secret := merchantSecret(seed, mID)
 
 		minA := 30
 		maxA := 60
@@ -258,6 +278,8 @@ type LoadgenController struct {
 	cancelAll    context.CancelFunc
 	wg           sync.WaitGroup
 	server       *http.Server
+	runID        string       // makes order IDs unique across runs
+	orderSeq     atomic.Int64 // shared, so a shop that is stopped and re-added never reuses an ID
 }
 
 // NewLoadgenController constructs a new controller instance.
@@ -285,6 +307,7 @@ func NewLoadgenController(
 		shopInterval: shopInterval,
 		ctx:          ctrlCtx,
 		cancelAll:    cancelAll,
+		runID:        strconv.FormatInt(time.Now().UnixMilli(), 36),
 	}
 }
 
@@ -432,7 +455,7 @@ func (c *LoadgenController) Scale(target int) {
 		} else {
 			sim = ShopSim{
 				ID:        fmt.Sprintf("merch_%04d", i+1),
-				Secret:    fmt.Sprintf("secret_scaled_%d", i+1),
+				Secret:    merchantSecret(c.cfg.Seed, fmt.Sprintf("merch_%04d", i+1)),
 				MinAccept: 30,
 				MaxAccept: 60,
 			}
@@ -579,12 +602,19 @@ func (c *LoadgenController) runShop(h *ShopHandle) {
 	ticker := time.NewTicker(c.shopInterval)
 	defer ticker.Stop()
 
-	orderSeq := 0
+	// The tick interval can be longer than the whole run, so the deadline needs its own timer.
+	start := time.Now()
+	runLength := c.deadline.Sub(start)
+	deadline := time.NewTimer(runLength)
+	defer deadline.Stop()
+
 	for {
 		select {
 		case <-h.ctx.Done():
 			return
 		case <-c.ctx.Done():
+			return
+		case <-deadline.C:
 			return
 		case <-ticker.C:
 			if time.Now().After(c.deadline) {
@@ -601,16 +631,20 @@ func (c *LoadgenController) runShop(h *ShopHandle) {
 				return
 			}
 
+			progress := float64(time.Since(start)) / float64(max(1, runLength))
+			if f := loadFactor(c.cfg.Scenario, progress); f < 1 && rng.Float64() >= f {
+				continue
+			}
+
 			h.inFlight.Add(1)
-			orderSeq++
-			c.executeJourney(h.ctx, h.sim, orderSeq, rng)
+			c.executeJourney(h.ctx, h.sim, c.orderSeq.Add(1), rng)
 			h.inFlight.Add(-1)
 		}
 	}
 }
 
-func (c *LoadgenController) executeJourney(ctx context.Context, s ShopSim, orderSeq int, rng *rand.Rand) {
-	orderID := fmt.Sprintf("ord_%s_%06d", s.ID, orderSeq)
+func (c *LoadgenController) executeJourney(ctx context.Context, s ShopSim, orderSeq int64, rng *rand.Rand) {
+	orderID := fmt.Sprintf("ord_%s_%s_%06d", c.runID, s.ID, orderSeq)
 
 	// Pick customer: hot customer or normal customer
 	var cust CustomerProfile
@@ -722,7 +756,7 @@ func (c *LoadgenController) executeJourney(ctx context.Context, s ShopSim, order
 		// Draw acceptance threshold from shop's range
 		targetP := s.MinAccept + rng.Intn(s.MaxAccept-s.MinAccept+1)
 		roll := rng.Intn(100)
-		if roll <= targetP {
+		if roll < targetP {
 			c.metrics.AcceptedOffers.Add(1)
 
 			acceptBody, _ := json.Marshal(map[string]any{
@@ -756,16 +790,21 @@ func (c *LoadgenController) executeJourney(ctx context.Context, s ShopSim, order
 					if loanID > 0 {
 						// Early repayment check
 						if rng.Float64() < c.cfg.EarlyRepayRate {
-							repayBody, _ := json.Marshal(map[string]any{
-								"amount":          amount,
-								"idempotency_key": fmt.Sprintf("repay_%s", orderID),
-							})
-							repayURL := fmt.Sprintf("%s/v1/loans/%d/repayments", c.cfg.LoanURL, loanID)
-							rpReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, repayURL, bytes.NewReader(repayBody))
+							repayBody, _ := json.Marshal(map[string]any{"amount": amount})
+							rpPath := fmt.Sprintf("/v1/loans/%d/repayments", loanID)
+							rpReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.CheckoutURL+rpPath, bytes.NewReader(repayBody))
+							rpTS := fmt.Sprintf("%d", time.Now().UnixMilli())
+							rpNonce := fmt.Sprintf("nonce_%s_%d_rep", s.ID, time.Now().UnixNano())
 							rpReq.Header.Set("Content-Type", "application/json")
+							rpReq.Header.Set("X-Merchant-Id", s.ID)
+							rpReq.Header.Set("X-Timestamp", rpTS)
+							rpReq.Header.Set("X-Nonce", rpNonce)
+							rpReq.Header.Set("X-Signature", signRequest(s.Secret, http.MethodPost, rpPath, rpTS, rpNonce, repayBody))
 							if rpResp, rpErr := c.client.Do(rpReq); rpErr == nil {
 								rpResp.Body.Close()
-								c.metrics.RepaymentsDone.Add(1)
+								if rpResp.StatusCode < 300 {
+									c.metrics.RepaymentsDone.Add(1)
+								}
 							}
 						}
 
@@ -788,7 +827,9 @@ func (c *LoadgenController) executeJourney(ctx context.Context, s ShopSim, order
 							rtReq.Header.Set("X-Signature", rtSig)
 							if rtResp, rtErr := c.client.Do(rtReq); rtErr == nil {
 								rtResp.Body.Close()
-								c.metrics.ReturnsProcessed.Add(1)
+								if rtResp.StatusCode < 300 {
+									c.metrics.ReturnsProcessed.Add(1)
+								}
 							}
 						}
 					}
@@ -797,8 +838,11 @@ func (c *LoadgenController) executeJourney(ctx context.Context, s ShopSim, order
 		} else {
 			c.metrics.Walkaways.Add(1)
 		}
-	} else {
+	} else if status == scorecard.OutcomeDeclined {
 		c.metrics.Declines.Add(1)
+	} else {
+		// Rejected before a decision was made (rate limit, 5xx, maintenance mode, ...)
+		c.metrics.Errors.Add(1)
 	}
 
 	// Fault Injection: Replay Nonce
@@ -811,7 +855,8 @@ func (c *LoadgenController) executeJourney(ctx context.Context, s ShopSim, order
 		rReq.Header.Set("X-Signature", sig)
 		if rResp, rErr := c.client.Do(rReq); rErr == nil {
 			rResp.Body.Close()
-			if rResp.StatusCode == http.StatusUnauthorized || rResp.StatusCode == http.StatusForbidden {
+			switch rResp.StatusCode {
+			case http.StatusConflict, http.StatusUnauthorized, http.StatusForbidden:
 				c.metrics.ReplayRejects.Add(1)
 			}
 		}
@@ -904,7 +949,13 @@ func main() {
 	flag.StringVar(&cfg.DataDir, "data-dir", "data", "directory for profiles and shop behavior")
 	flag.StringVar(&cfg.TranscriptDir, "transcript-dir", "reports/transcripts", "directory for transcripts")
 	flag.StringVar(&cfg.ControlAddr, "control-addr", "", "HTTP control address for ops-api controls (e.g. :8088)")
+	flag.StringVar(&cfg.Scenario, "scenario", ScenarioConstant, "load profile: constant or increasing")
 	flag.Parse()
+
+	if cfg.Scenario != ScenarioConstant && cfg.Scenario != ScenarioIncreasing {
+		fmt.Fprintf(os.Stderr, "Unknown scenario %q (use constant or increasing)\n", cfg.Scenario)
+		os.Exit(2)
+	}
 
 	if env := os.Getenv("LOADGEN_PORT"); env != "" && cfg.ControlAddr == "" {
 		cfg.ControlAddr = ":" + env

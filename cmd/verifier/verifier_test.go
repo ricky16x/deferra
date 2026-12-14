@@ -1,10 +1,14 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/ricky16x/deferra/internal/scorecard"
 )
 
 // TestGenerateReport verifies markdown report generation per Spec Section 15.
@@ -97,5 +101,28 @@ func TestCheckResultFailures(t *testing.T) {
 	}
 	if !strings.Contains(string(content), "| 1 | Ledger balance | **FAIL** |") {
 		t.Errorf("report did not mark failing check row")
+	}
+}
+
+// TestReplayWithRedactedInputs verifies that decisions stored without the PAN replay to the same result.
+func TestReplayWithRedactedInputs(t *testing.T) {
+	asOf := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	input := scorecard.EvaluationInput{
+		OrderID: "o", CustomerID: "c", OrderAmount: 300000, PAN: "ABCDE1234F", AsOf: asOf,
+		Consent: scorecard.ConsentBlock{Given: true, Purpose: "credit"},
+		Income:  &scorecard.IncomeBlock{MonthlyIncome: 9000000},
+	}
+	cfg, _ := json.Marshal(scorecard.DefaultConfigV1())
+	plain, _ := json.Marshal(input)
+	stored, _ := json.Marshal(input.Redacted())
+	if strings.Contains(string(stored), input.PAN) {
+		t.Fatal("stored inputs contain the PAN")
+	}
+	want, err := replayDecision(plain, cfg)
+	if err != nil || want.Outcome != scorecard.OutcomeApproved {
+		t.Fatalf("unexpected decision %+v, %v", want, err)
+	}
+	if got, err := replayDecision(stored, cfg); err != nil || got != want {
+		t.Errorf("replay gives %+v, %v; want %+v", got, err, want)
 	}
 }

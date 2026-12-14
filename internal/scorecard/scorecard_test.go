@@ -301,7 +301,7 @@ func TestKnockouts(t *testing.T) {
 }
 
 // TestNewCustomerPricingCap verifies Spec Section 2.2:
-// "Customers new to us are capped at Tier 3 pricing until their first loan is closed."
+// Customers new to us are capped at Tier 3 pricing until they have taken their first loan (DECISIONS.md #10).
 func TestNewCustomerPricingCap(t *testing.T) {
 	cfg := scorecard.DefaultConfigV1()
 	input := makeBaseInput()
@@ -447,5 +447,21 @@ func TestDecisionReplayDeterminism(t *testing.T) {
 			t.Fatalf("replay %d pricing differed: tier %d vs %d, rate %d vs %d",
 				i, p.Tier, firstPricing.Tier, p.AnnualRateBps, firstPricing.AnnualRateBps)
 		}
+	}
+}
+
+// TestNothingAffordableIsDeclined verifies that a customer whose obligations already exceed the
+// affordability limit is declined instead of being approved for a zero-principal loan.
+func TestNothingAffordableIsDeclined(t *testing.T) {
+	input := makeBaseInput()
+	input.Income.MonthlyIncome = money.FromPaise(2000000)
+	input.BureauReport = &bureau.BureauReport{Summary: bureau.BureauSummary{TotalMonthlyEMI: money.FromPaise(1000000)}}
+
+	res, err := pricing.CalculatePricing(4.20, input, scorecard.DefaultConfigV1())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status != scorecard.OutcomeDeclined || !res.CappedByAfford {
+		t.Errorf("expected affordability decline, got %+v", res)
 	}
 }

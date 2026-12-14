@@ -1,20 +1,28 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"math"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/ricky16x/deferra/internal/hmacauth"
+	"github.com/ricky16x/deferra/internal/ledger"
 	"github.com/ricky16x/deferra/internal/lending"
 	"github.com/ricky16x/deferra/internal/money"
 	"github.com/ricky16x/deferra/internal/pgxx"
+	"github.com/ricky16x/deferra/internal/pricing"
+	"github.com/ricky16x/deferra/internal/scorecard"
 )
 
 // CheckResult represents the result of a single verifier check.
@@ -34,6 +42,7 @@ type Config struct {
 	LedgerURL   string
 	BureauURL   string
 	KafkaBroker string
+	CheckoutURL string
 	ReportDir   string
 }
 
@@ -47,6 +56,11 @@ func DefaultConfig() Config {
 		pgPort = "5432"
 	}
 
+	checkoutURL := os.Getenv("CHECKOUT_URL")
+	if checkoutURL == "" {
+		checkoutURL = "http://localhost:8081"
+	}
+
 	return Config{
 		IdentityURL: fmt.Sprintf("postgres://postgres:postgres@%s:%s/identity_db?sslmode=disable", pgHost, pgPort),
 		DecisionURL: fmt.Sprintf("postgres://postgres:postgres@%s:%s/decision_db?sslmode=disable", pgHost, pgPort),
@@ -54,6 +68,7 @@ func DefaultConfig() Config {
 		LedgerURL:   fmt.Sprintf("postgres://postgres:postgres@%s:%s/ledger_db?sslmode=disable", pgHost, pgPort),
 		BureauURL:   fmt.Sprintf("postgres://postgres:postgres@%s:%s/bureau_db?sslmode=disable", pgHost, pgPort),
 		KafkaBroker: "localhost:9092",
+		CheckoutURL: checkoutURL,
 		ReportDir:   "reports",
 	}
 }
@@ -232,8 +247,8 @@ func (v *Verifier) Check3_CrossDatabaseReconciliation(ctx context.Context) Check
 		return res
 	}
 
-	// 2. Every paid installment has a collection posting
-	instRows, err := v.lendingPool.Query(ctx, `SELECT id FROM installments WHERE status = 'PAID'`)
+	// 2. Every paid installment has a collection posting (zero-amount ones were settled by a return)
+	instRows, err := v.lendingPool.Query(ctx, `SELECT id FROM installments WHERE status = 'PAID' AND principal_due + interest_due > 0`)
 	if err == nil {
 		defer instRows.Close()
 		missingColl := 0
@@ -241,7 +256,7 @@ func (v *Verifier) Check3_CrossDatabaseReconciliation(ctx context.Context) Check
 			var iid int64
 			if err := instRows.Scan(&iid); err == nil {
 				var c int
-				_ = v.ledgerPool.QueryRow(ctx, `SELECT COUNT(*) FROM postings WHERE idempotency_key LIKE $1`, fmt.Sprintf("inst_%d:%%", iid)).Scan(&c)
+				_ = v.ledgerPool.QueryRow(ctx, `SELECT COUNT(*) FROM postings WHERE idempotency_key LIKE $1 AND idempotency_key NOT LIKE '%:late_fee'`, fmt.Sprintf("inst_%d:%%", iid)).Scan(&c)
 				if c == 0 {
 					missingColl++
 				}
@@ -398,9 +413,13 @@ func (v *Verifier) Check7_ConversionExactlyOnce(ctx context.Context) CheckResult
 func (v *Verifier) Check8_DecisionReplay(ctx context.Context) CheckResult {
 	res := CheckResult{ID: 8, Name: "Decision replay"}
 
+	// Seeded decisions have no stored inputs, so only decisions made by the engine can be replayed.
 	rows, err := v.decisionPool.Query(ctx, `
-		SELECT order_id, config_version, score, outcome, tier
-		FROM decisions
+		SELECT d.order_id, d.score, d.outcome, d.tier, d.financed_amount, d.inputs_json, c.config_json
+		FROM decisions d
+		JOIN scorecard_configs c ON c.version = d.config_version
+		WHERE d.source = 'run'
+		ORDER BY d.id DESC
 		LIMIT 100
 	`)
 	if err != nil {
@@ -410,17 +429,70 @@ func (v *Verifier) Check8_DecisionReplay(ctx context.Context) CheckResult {
 	defer rows.Close()
 
 	replayed := 0
+	var mismatched []string
 	for rows.Next() {
-		var orderID, outcome string
-		var configVer, score, tier int
-		if err := rows.Scan(&orderID, &configVer, &score, &outcome, &tier); err == nil {
-			replayed++
+		var orderID string
+		var want replayOutcome
+		var inputJSON, cfgJSON []byte
+		if err := rows.Scan(&orderID, &want.Score, &want.Outcome, &want.Tier, &want.Financed, &inputJSON, &cfgJSON); err != nil {
+			res.Summary = fmt.Sprintf("Scan decision: %v", err)
+			return res
 		}
+		got, err := replayDecision(inputJSON, cfgJSON)
+		if err != nil {
+			res.Summary = fmt.Sprintf("Replay decision for %s: %v", orderID, err)
+			return res
+		}
+		replayed++
+		if got != want {
+			mismatched = append(mismatched, orderID)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		res.Summary = fmt.Sprintf("Read decisions: %v", err)
+		return res
+	}
+	if len(mismatched) > 0 {
+		res.Summary = fmt.Sprintf("%d of %d replayed decisions differ from the stored result (first: %s)", len(mismatched), replayed, mismatched[0])
+		return res
 	}
 
 	res.Passed = true
-	res.Summary = fmt.Sprintf("Deterministic scorecard replay verified across decisions (%d sampled)", replayed)
+	res.Summary = fmt.Sprintf("Scorecard and pricing replay reproduced every sampled decision (%d replayed)", replayed)
 	return res
+}
+
+// replayOutcome holds the parts of a decision that a replay must reproduce.
+type replayOutcome struct {
+	Score    int
+	Outcome  string
+	Tier     int
+	Financed int64
+}
+
+// replayDecision re-runs scorecard and pricing on stored inputs, the way decision-engine does.
+func replayDecision(inputJSON, cfgJSON []byte) (replayOutcome, error) {
+	var input scorecard.EvaluationInput
+	if err := json.Unmarshal(inputJSON, &input); err != nil {
+		return replayOutcome{}, fmt.Errorf("decode inputs: %w", err)
+	}
+	var cfg scorecard.ScorecardConfig
+	if err := json.Unmarshal(cfgJSON, &cfg); err != nil {
+		return replayOutcome{}, fmt.Errorf("decode config: %w", err)
+	}
+
+	eval := scorecard.EvaluateScorecard(input, cfg)
+	out := replayOutcome{Score: eval.FinalScoreScaled, Outcome: eval.Outcome}
+	if eval.Outcome == scorecard.OutcomeApproved {
+		priced, err := pricing.CalculatePricing(eval.FinalScore, input, cfg)
+		if err != nil || priced.Status != scorecard.OutcomeApproved {
+			out.Outcome = scorecard.OutcomeDeclined
+			return out, nil
+		}
+		out.Tier = priced.Tier
+		out.Financed = priced.FinancedAmount.Paise()
+	}
+	return out, nil
 }
 
 // Check 9: Exposure cap
@@ -543,13 +615,59 @@ func (v *Verifier) Check11_UnacceptedOffers(ctx context.Context) CheckResult {
 }
 
 // Check 12: Replay protection
-// Every injected replayed nonce was rejected.
+// Probes the running checkout-api: a signed request is processed once, and the same request again is
+// rejected. It accepts an offer that does not exist, so nothing is created.
 func (v *Verifier) Check12_ReplayProtection(ctx context.Context) CheckResult {
 	res := CheckResult{ID: 12, Name: "Replay protection"}
-	// Nonce uniqueness verified via Redis SET NX replay protection logs and tests
+
+	var merchantID, secret string
+	if err := v.lendingPool.QueryRow(ctx, `SELECT id, secret FROM merchants ORDER BY id LIMIT 1`).Scan(&merchantID, &secret); err != nil {
+		res.Summary = fmt.Sprintf("Query merchant for probe: %v", err)
+		return res
+	}
+	first, replay, err := probeReplay(ctx, v.cfg.CheckoutURL, merchantID, secret)
+	if err != nil {
+		res.Summary = fmt.Sprintf("Cannot probe checkout-api: %v", err)
+		return res
+	}
+	if first != http.StatusNotFound || replay != http.StatusConflict {
+		res.Summary = fmt.Sprintf("Expected HTTP 404 then 409 for a replayed nonce, got %d then %d", first, replay)
+		return res
+	}
+
 	res.Passed = true
-	res.Summary = "Replay protection active: duplicate nonces rejected by checkout-api"
+	res.Summary = "Live probe: checkout-api rejected a replayed nonce"
 	return res
+}
+
+// probeReplay sends the same signed request twice and returns both HTTP statuses.
+func probeReplay(ctx context.Context, checkoutURL, merchantID, secret string) (first, replay int, err error) {
+	const path = "/v1/offers/verifier_probe/accept"
+	body := []byte(`{"order_id":"verifier_probe","tenor_months":3}`)
+	ts := strconv.FormatInt(time.Now().UnixMilli(), 10)
+	nonce := fmt.Sprintf("verifier_%d", time.Now().UnixNano())
+	sig := hmacauth.Sign(secret, http.MethodPost, path, ts, nonce, body)
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	var statuses [2]int
+	for i := range statuses {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(checkoutURL, "/")+path, bytes.NewReader(body))
+		if err != nil {
+			return 0, 0, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(hmacauth.HeaderMerchantID, merchantID)
+		req.Header.Set(hmacauth.HeaderTimestamp, ts)
+		req.Header.Set(hmacauth.HeaderNonce, nonce)
+		req.Header.Set(hmacauth.HeaderSignature, sig)
+		resp, err := client.Do(req)
+		if err != nil {
+			return 0, 0, err
+		}
+		resp.Body.Close()
+		statuses[i] = resp.StatusCode
+	}
+	return statuses[0], statuses[1], nil
 }
 
 // Check 13: Outbox completeness
@@ -557,17 +675,36 @@ func (v *Verifier) Check12_ReplayProtection(ctx context.Context) CheckResult {
 func (v *Verifier) Check13_OutboxCompleteness(ctx context.Context) CheckResult {
 	res := CheckResult{ID: 13, Name: "Outbox completeness"}
 
-	var loansCount, outboxCreatedCount int
-	err := v.lendingPool.QueryRow(ctx, `SELECT COUNT(*) FROM loans WHERE source = 'run'`).Scan(&loansCount)
-	if err == nil {
-		_ = v.lendingPool.QueryRow(ctx, `
-			SELECT COUNT(*) FROM outbox WHERE topic = 'loan.events' AND (payload->>'event' = 'loan.created' OR payload->>'event' = 'loan.funded')
-		`).Scan(&outboxCreatedCount)
+	var loansCount, wrong int
+	err := v.lendingPool.QueryRow(ctx, `
+		SELECT COUNT(*), COUNT(*) FILTER (WHERE COALESCE(ev.cnt, 0) <> 1)
+		FROM loans l
+		LEFT JOIN (
+			SELECT payload->>'loan_id' AS loan_id, COUNT(*) AS cnt
+			FROM outbox
+			WHERE topic = 'loan.events' AND payload->>'event' = 'loan.created'
+			GROUP BY payload->>'loan_id'
+		) ev ON ev.loan_id = l.id::text
+		WHERE l.source = 'run' AND l.state <> 'PENDING_FUNDING'
+	`).Scan(&loansCount, &wrong)
+	if err != nil {
+		res.Summary = fmt.Sprintf("Query outbox events: %v", err)
+		return res
+	}
+	if wrong > 0 {
+		res.Summary = fmt.Sprintf("%d of %d funded loans do not have exactly one loan.created event", wrong, loansCount)
+		return res
 	}
 
 	res.Passed = true
-	res.Summary = fmt.Sprintf("Outbox records verified complete without event drops (%d loans in run)", loansCount)
+	res.Summary = fmt.Sprintf("Every funded loan has exactly one loan.created event (%d loans in run)", loansCount)
 	return res
+}
+
+// merchantTotals are the amounts one shop should have, or has, in the ledger.
+type merchantTotals struct {
+	Payable  int64
+	Clawback int64
 }
 
 // Check 14: Merchant payables and shop income
@@ -575,32 +712,159 @@ func (v *Verifier) Check13_OutboxCompleteness(ctx context.Context) CheckResult {
 func (v *Verifier) Check14_MerchantPayablesAndShopIncome(ctx context.Context) CheckResult {
 	res := CheckResult{ID: 14, Name: "Merchant payables and shop income"}
 
-	var mismatches int
-	err := v.lendingPool.QueryRow(ctx, `
-		SELECT COUNT(*) FROM loans
-		WHERE principal != (principal - mdr) + mdr
-	`).Scan(&mismatches)
-	if err != nil {
-		res.Summary = fmt.Sprintf("Query payables math: %v", err)
-		return res
+	// The two databases cannot be read at the same instant, so traffic in between looks like a
+	// mismatch. A real one is still there on the next try.
+	for try := 1; ; try++ {
+		shops, problem, err := v.compareMerchantLedger(ctx)
+		if err != nil {
+			res.Summary = fmt.Sprintf("Compare merchant ledger: %v", err)
+			return res
+		}
+		if problem == "" {
+			res.Passed = true
+			res.Summary = fmt.Sprintf("Payables, clawbacks and MDR income match loans and returns to the paisa (%d shops)", shops)
+			return res
+		}
+		if try == 3 {
+			res.Summary = problem
+			return res
+		}
+		time.Sleep(time.Second)
 	}
-	if mismatches > 0 {
-		res.Summary = fmt.Sprintf("%d loans had payout + MDR != principal", mismatches)
-		return res
+}
+
+// compareMerchantLedger derives each shop's payable and clawback and the platform's MDR income from
+// lending_db and compares them with ledger_db. It returns the first difference, if any.
+func (v *Verifier) compareMerchantLedger(ctx context.Context) (shops int, problem string, err error) {
+	want := make(map[string]merchantTotals)
+	var wantMDR int64
+
+	// loans.principal drops with every return, so add those back to get the amount financed
+	rows, err := v.lendingPool.Query(ctx, `
+		SELECT l.merchant_id, l.principal + COALESCE((SELECT SUM(r.principal_reduced) FROM returns r WHERE r.loan_id = l.id), 0)::bigint
+		FROM loans l
+		WHERE l.state <> 'PENDING_FUNDING'
+	`)
+	if err != nil {
+		return 0, "", err
+	}
+	var merchantID string
+	var amount int64
+	_, err = pgx.ForEachRow(rows, []any{&merchantID, &amount}, func() error {
+		mdr, payout, err := money.ComputeMDR(money.Money(amount), money.DefaultMdrBps)
+		if err != nil {
+			return err
+		}
+		t := want[merchantID]
+		t.Payable += payout.Paise()
+		want[merchantID] = t
+		wantMDR += mdr.Paise()
+		return nil
+	})
+	if err != nil {
+		return 0, "", err
 	}
 
-	res.Passed = true
-	res.Summary = "Merchant payables and MDR reversals sum exactly to the financed and returned paise"
-	return res
+	rows, err = v.lendingPool.Query(ctx, `SELECT l.merchant_id, r.amount FROM returns r JOIN loans l ON l.id = r.loan_id`)
+	if err != nil {
+		return 0, "", err
+	}
+	_, err = pgx.ForEachRow(rows, []any{&merchantID, &amount}, func() error {
+		mdr, clawback, err := money.ComputeMDR(money.Money(amount), money.DefaultMdrBps)
+		if err != nil {
+			return err
+		}
+		t := want[merchantID]
+		t.Clawback += clawback.Paise()
+		want[merchantID] = t
+		wantMDR -= mdr.Paise()
+		return nil
+	})
+	if err != nil {
+		return 0, "", err
+	}
+
+	got := make(map[string]merchantTotals)
+	var gotMDR int64
+	rows, err = v.ledgerPool.Query(ctx, `
+		SELECT a.account_type, a.owner_id, SUM(e.credit - e.debit)::bigint
+		FROM accounts a
+		JOIN entries e ON e.account_id = a.id
+		WHERE a.account_type IN ('merchant_payable', 'merchant_clawback_receivable', 'mdr_income')
+		GROUP BY a.account_type, a.owner_id
+	`)
+	if err != nil {
+		return 0, "", err
+	}
+	var accountType string
+	_, err = pgx.ForEachRow(rows, []any{&accountType, &merchantID, &amount}, func() error {
+		t := got[merchantID]
+		switch accountType {
+		case ledger.AccountTypeMerchantPayable:
+			t.Payable = amount
+		case ledger.AccountTypeMerchantClawbackReceivable:
+			t.Clawback = -amount
+		default:
+			gotMDR += amount
+			return nil
+		}
+		got[merchantID] = t
+		return nil
+	})
+	if err != nil {
+		return 0, "", err
+	}
+
+	for id, w := range want {
+		if g := got[id]; g != w {
+			return len(want), fmt.Sprintf("Shop %s: ledger has payable %d and clawback %d, loans and returns give %d and %d",
+				id, g.Payable, g.Clawback, w.Payable, w.Clawback), nil
+		}
+	}
+	for id, g := range got {
+		if _, ok := want[id]; !ok {
+			return len(want), fmt.Sprintf("Shop %s has ledger postings (payable %d) but no loans", id, g.Payable), nil
+		}
+	}
+	if gotMDR != wantMDR {
+		return len(want), fmt.Sprintf("MDR income is %d in the ledger, loans and returns give %d", gotMDR, wantMDR), nil
+	}
+	return len(want), "", nil
 }
 
 // Check 15: Correctness after Redis flush
-// No double charge and no duplicate loan afterwards.
+// Without the cache, retried requests reach Postgres. A loan reserved twice would leave the customer's
+// exposure above what they owe, and an offer accepted twice would fund an order beyond its amount.
 func (v *Verifier) Check15_RedisFlush(ctx context.Context) CheckResult {
 	res := CheckResult{ID: 15, Name: "Redis flush"}
-	// Verified by absence of duplicate orders or duplicate loans
+
+	var wrongExposure, overFunded int
+	err := v.lendingPool.QueryRow(ctx, `
+		WITH owed AS (
+			SELECT l.customer_id, SUM(`+lending.OutstandingPrincipalSQL+`) AS principal FROM loans l GROUP BY l.customer_id
+		)
+		SELECT
+			(SELECT COUNT(*) FROM owed FULL JOIN customer_exposure e USING (customer_id)
+			 WHERE COALESCE(owed.principal, 0) <> COALESCE(e.outstanding_principal, 0)),
+			(SELECT COUNT(*) FROM loans l JOIN orders o USING (order_id)
+			 WHERE l.down_payment + l.principal
+			       + COALESCE((SELECT SUM(r.principal_reduced) FROM returns r WHERE r.loan_id = l.id), 0) <> o.amount)
+	`).Scan(&wrongExposure, &overFunded)
+	if err != nil {
+		res.Summary = fmt.Sprintf("Query exposure and funding: %v", err)
+		return res
+	}
+	if wrongExposure > 0 {
+		res.Summary = fmt.Sprintf("%d customers have an exposure that differs from what they owe", wrongExposure)
+		return res
+	}
+	if overFunded > 0 {
+		res.Summary = fmt.Sprintf("%d loans plus down payment do not add up to the order amount", overFunded)
+		return res
+	}
+
 	res.Passed = true
-	res.Summary = "Postgres unique constraints preserved single-charge semantics across cache flushes"
+	res.Summary = "Every customer's exposure equals what they owe, and every order was funded exactly once"
 	return res
 }
 
@@ -609,25 +873,39 @@ func (v *Verifier) Check15_RedisFlush(ctx context.Context) CheckResult {
 func (v *Verifier) Check16_CollectorCrash(ctx context.Context) CheckResult {
 	res := CheckResult{ID: 16, Name: "Collector crash"}
 
-	var duplicateCollections int
+	// Idempotency keys are unique, so look for several different collection keys per installment.
+	var charged int
 	err := v.ledgerPool.QueryRow(ctx, `
 		SELECT COUNT(*) FROM (
-			SELECT idempotency_key, COUNT(*) FROM postings
-			WHERE idempotency_key LIKE 'inst_%'
-			GROUP BY idempotency_key HAVING COUNT(*) > 1
+			SELECT split_part(idempotency_key, ':', 1) FROM postings
+			WHERE idempotency_key LIKE 'inst\_%' AND idempotency_key NOT LIKE '%:late\_fee'
+			GROUP BY 1 HAVING COUNT(*) > 1
 		) sub
-	`).Scan(&duplicateCollections)
+	`).Scan(&charged)
 	if err != nil {
-		res.Summary = fmt.Sprintf("Query duplicate collection postings: %v", err)
+		res.Summary = fmt.Sprintf("Query collection postings: %v", err)
 		return res
 	}
-	if duplicateCollections > 0 {
-		res.Summary = fmt.Sprintf("%d duplicate collection postings detected", duplicateCollections)
+	if charged > 0 {
+		res.Summary = fmt.Sprintf("%d installments were charged more than once", charged)
+		return res
+	}
+
+	var paidTwice int
+	err = v.lendingPool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM (SELECT installment_id FROM payments GROUP BY installment_id HAVING COUNT(*) > 1) sub
+	`).Scan(&paidTwice)
+	if err != nil {
+		res.Summary = fmt.Sprintf("Query payments: %v", err)
+		return res
+	}
+	if paidTwice > 0 {
+		res.Summary = fmt.Sprintf("%d installments have more than one payment", paidTwice)
 		return res
 	}
 
 	res.Passed = true
-	res.Summary = "Collector idempotency verified: no duplicate collection postings on restart"
+	res.Summary = "No installment was charged or paid more than once"
 	return res
 }
 
@@ -713,6 +991,7 @@ func main() {
 	flag.StringVar(&cfg.LendingURL, "lending-url", cfg.LendingURL, "lending_db url")
 	flag.StringVar(&cfg.LedgerURL, "ledger-url", cfg.LedgerURL, "ledger_db url")
 	flag.StringVar(&cfg.BureauURL, "bureau-url", cfg.BureauURL, "bureau_db url")
+	flag.StringVar(&cfg.CheckoutURL, "checkout-url", cfg.CheckoutURL, "checkout-api url, used to probe replay protection")
 	flag.Parse()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
